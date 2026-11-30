@@ -20,6 +20,8 @@ The general flow looks as follows:
     * `./manifests/scenarios/gmp`: Google Cloud Managed Service for Prometheus collector (`prometheus-engine/prometheus`).
     * `./manifests/scenarios/gmp-otel`: Go OpenTelemetry Collector (`otelcol-contrib`) with `prometheus` receiver and `googlemanagedprometheus` exporter.
     * `./manifests/scenarios/otap-rust`: Rust OTAP Dataflow Engine (`df_engine`) with `urn:otel:receiver:prometheus` (`prometheus/scrape.rs`), `urn:otel:extension:gcp_auth`, and `urn:otel:exporter:otlp_grpc` exporting to Google Cloud Telemetry (`https://telemetry.googleapis.com:443`).
+    * `./manifests/scenarios/prometheus-monolith`: Monolith Prometheus (`v3.16.0`) scraping `avalanche` into local TSDB while `tools/querygen` runs a `prombench`-style PromQL query workload (instant, range, aggregations, `histogram_quantile`, arithmetic, set operators, `topk`).
+    * `./manifests/scenarios/clickhouse-promql`: ClickHouse (`26.11`) with the native `TimeSeries` table engine and `prometheus_api_v1` HTTP handler (`prometheusQuery` / `prometheusQueryRange`), fed by Prometheus in `--agent` mode scraping the same `avalanche` targets and queried by the identical `tools/querygen` PromQL workload.
     
     `prombenchy` setup uses separate meta-monitoring containers in `core` namespace:
     * Separate Prometheus for gathering metrics about core resources and collectors (available locally, but also sends all to GCM). Make sure your pod has `app=collector` label and relevant port name has `-ins` suffix, to be scraped by this core Prometheus. There is also a dashboard you can apply to GCM in `./dashboards/`.
@@ -27,9 +29,10 @@ The general flow looks as follows:
 
 * `make stop CLUSTER_NAME=my-prombenchy BENCH_NAME=<name of benchmark, also k8s namespace> SCENARIO=./manifests/scenarios/gmp` kill the node-pool and experiment.
 
-## Bonus CLI
+## Bonus CLIs
 
-See [tools/mtypes](./tools/mtypes) to learn about a small CLI for gathering statistics about metric types from a given scrape page. It also can "generate" [avalanche](https://github.com/prometheus-community/avalanche) flags.
+* [tools/mtypes](./tools/mtypes): gather statistics about metric types from a scrape page and generate [avalanche](https://github.com/prometheus-community/avalanche) flags.
+* [tools/querygen](./tools/querygen): PromQL query load generator adapted from `prombench`'s `load-generator` (`8_loadgen.yaml` format) for single-target Prometheus HTTP API v1 endpoints (Prometheus and ClickHouse).
 
 ## TODOs
 
