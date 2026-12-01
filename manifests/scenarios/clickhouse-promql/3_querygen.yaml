@@ -1,0 +1,124 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: querygen-config
+  namespace: {{ .Env.BENCH_NAME }}
+data:
+  # Identical PromQL query workload to manifests/scenarios/prometheus-monolith/2_querygen.yaml,
+  # executed against ClickHouse's native prometheus_api_v1 handler (backed by prometheusQuery /
+  # prometheusQueryRange over the TimeSeries table).
+  config.yaml: |
+    querier:
+      groups:
+      - name: simple_range
+        interval: 10s
+        type: range
+        start: 2h
+        end: 1h
+        step: 15s
+        queries:
+        - expr: avalanche_gauge_metric_mmmmm_0_0
+        - expr: avalanche_gauge_metric_mmmmm_0_1
+        - expr: avalanche_counter_metric_mmmmm_0_0_total
+        - expr: avalanche_summary_metric_mmmmm_0_0_count
+        - expr: 'avalanche_counter_metric_mmmmm_0_1_total{job="avalanche",series_id="0"}'
+      - name: aggr_instant
+        interval: 15s
+        type: instant
+        queries:
+        - expr: sum by(pod) (avalanche_gauge_metric_mmmmm_0_0)
+        - expr: sum by(instance) (rate(avalanche_counter_metric_mmmmm_0_0_total{series_id!="0"}[5m]))
+        - expr: sum by(instance) (rate(avalanche_counter_metric_mmmmm_0_1_total[5m]))
+        - expr: sum by(instance) (rate(avalanche_counter_metric_mmmmm_0_2_total[5m]))
+        - expr: sum by(instance) (rate(avalanche_counter_metric_mmmmm_0_3_total{series_id=~"0|1|2|3"}[5m]))
+      - name: aggr_range
+        interval: 30s
+        type: range
+        start: 1h
+        end: 0h
+        step: 15s
+        queries:
+        - expr: sum by(pod) (avalanche_gauge_metric_mmmmm_0_0)
+        - expr: sum by(instance) (rate(avalanche_counter_metric_mmmmm_0_0_total{series_id!="0"}[5m]))
+        - expr: sum by(instance) (rate(avalanche_counter_metric_mmmmm_0_1_total[5m]))
+        - expr: sum by(instance) (rate(avalanche_counter_metric_mmmmm_0_2_total[5m]))
+        - expr: sum by(instance) (rate(avalanche_counter_metric_mmmmm_0_3_total{series_id=~"0|1|2|3"}[5m]))
+      - name: heavy_instant
+        interval: 60s
+        type: instant
+        queries:
+        - expr: rate(avalanche_counter_metric_mmmmm_0_4_total{series_id=~"0|1|2|3|4"}[5m])
+        - expr: sum without(instance) (rate(avalanche_counter_metric_mmmmm_0_4_total{series_id=~"0|1|2|3|4"}[5m]))
+        - expr: histogram_quantile(0.99, sum by(series_id, le) (rate(avalanche_histogram_metric_mmmmm_0_0_bucket{series_id=~"0|1|2|3|4"}[5m])))
+        - expr: histogram_quantile(0.99, sum by(instance, le) (rate(avalanche_histogram_metric_mmmmm_0_1_bucket[5m])))
+      - name: arithmetic_operation
+        interval: 30s
+        type: instant
+        queries:
+        - expr: rate(avalanche_counter_metric_mmmmm_0_5_total[5m]) * 60
+        - expr: rate(avalanche_counter_metric_mmmmm_0_6_total{series_id=~"0|1|2|3"}[5m]) - rate(avalanche_histogram_metric_mmmmm_0_2_sum{series_id=~"0|1|2|3"}[5m])
+        - expr: rate(avalanche_summary_metric_mmmmm_0_0_sum{job=~"avalanche.*"}[5m]) / rate(avalanche_summary_metric_mmmmm_0_0_count{job=~"avalanche.*"}[5m])
+        - expr: sum by (instance, job) (rate(avalanche_counter_metric_mmmmm_0_7_total[5m])) / sum by (instance, job) (rate(avalanche_counter_metric_mmmmm_0_8_total[10m]))
+      - name: logic_operator
+        interval: 30s
+        type: instant
+        queries:
+        - expr: avalanche_histogram_metric_mmmmm_0_3_sum{series_id="0"} or avalanche_histogram_metric_mmmmm_0_3_sum{series_id="1"}
+        - expr: avalanche_histogram_metric_mmmmm_0_3_count{job="avalanche"} unless avalanche_histogram_metric_mmmmm_0_3_count{series_id="0"}
+      - name: topk
+        interval: 10s
+        type: instant
+        queries:
+        - expr: topk(20, sum(rate(avalanche_summary_metric_mmmmm_0_1_count[5m])) by (instance, job))
+        - expr: topk(10, sum(avalanche_histogram_metric_mmmmm_0_4_count) by (series_id, job))
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: querygen
+  namespace: {{ .Env.BENCH_NAME }}
+  labels:
+    app: collector
+    benchmark: {{ .Env.BENCH_NAME }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: querygen
+  template:
+    metadata:
+      labels:
+        app: collector
+        app.kubernetes.io/name: querygen
+        benchmark: {{ .Env.BENCH_NAME }}
+    spec:
+      containers:
+      - name: querygen
+        image: gcr.io/gpe-test-1/prombenchy-querygen:v0.1.0
+        args:
+        - --config=/etc/loadgen/config.yaml
+        - --target-url=http://clickhouse:8123/prometheus
+        - --target-name=clickhouse
+        - --http-method=GET
+        - --warmup=30s
+        - --listen-address=:8080
+        ports:
+        - name: loadgen-ins
+          containerPort: 8080
+        resources:
+          requests:
+            cpu: 200m
+            memory: 128Mi
+          limits:
+            memory: 512Mi
+        volumeMounts:
+        - name: config
+          mountPath: /etc/loadgen
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          name: querygen-config
+      nodeSelector:
+        role: {{ .Env.BENCH_NAME }}-work

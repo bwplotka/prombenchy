@@ -46,8 +46,8 @@ GOMODS := $(shell find . -name "go.mod" | grep -v .bingo | xargs dirname)
 .PHONY: test
 test:
 	@for gomod in $(GOMODS); do \
-		cd $$gomod && go test -v ./...; \
-    done
+		(cd $$gomod && go test -v ./...); \
+	done
 
 GOFUMPT = gofumpt
 $(GOFUMPT):
