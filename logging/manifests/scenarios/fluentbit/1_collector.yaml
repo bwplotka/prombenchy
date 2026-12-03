@@ -22,13 +22,14 @@ data:
       HTTP_Server:     On
       HTTP_Listen:     0.0.0.0
       HTTP_Port:       2020
+      Health_Check:    On
       Coro_Stack_Size: 65024
 
     pipeline:
       inputs:
         - name:              tail
           Alias:             bench_containers
-          Tag:               k8s_container.loggen.{{ .Env.BENCH_NAME }}.loggen
+          Tag:               k8s_container.{{ .Env.BENCH_NAME }}.loggen.loggen
           Path:              /var/log/bench/workload.log
           DB:                /var/lib/fluentbit/flb_bench.db
           Parser:            containerd
@@ -41,26 +42,6 @@ data:
           Read_from_Head:    True
           File_Cache_Advise: false
 
-      filters:
-        - name:         parser
-          Match:        k8s_container.*
-          Key_Name:     message
-          Reserve_Data: On
-          Parser:       glog
-          Parser:       json
-
-        - name:         modify
-          Match:        k8s_container.*
-          Copy:         level severity
-
-        # Lightweight Lua filter mirroring GKE Node Logging V3's per-record
-        # Lua normalization step (parser.lua).
-        - name:         lua
-          Alias:        gke_v3_lua
-          Match:        k8s_container.*
-          Script:       /fluent-bit/etc/normalize.lua
-          Call:         process_record
-
       outputs:
         - name:                 stackdriver
           Alias:                cloud-logging-k8s-container
@@ -68,8 +49,8 @@ data:
           Resource:             k8s_container
           k8s_cluster_name:     {{ .Env.CLUSTER_NAME }}
           k8s_cluster_location: {{ .Env.ZONE }}
-          severity_key:         severity
           export_to_project_id: {{ .Env.PROJECT_ID }}
+          compress:             gzip
           workers:              1
           Retry_Limit:          3
           tls:                  On
@@ -83,38 +64,6 @@ data:
         Reserve_Data      On
         Time_Format       %Y-%m-%dT%H:%M:%S.%L%z
         Skip_Empty_Values false
-
-    [PARSER]
-        Name              json
-        Format            json
-
-    [PARSER]
-        Name              glog
-        Format            regex
-        Regex             ^(?<severity>\w)\d{4}?\d{4} [^\s]*\s+(?<pid>\d+)\s+(?<source_file>[^ \]]+)\:(?<source_line>\d+)\]\s(?<message>.*)$
-
-  normalize.lua: |
-    local severity_map = {
-      I = "INFO",
-      W = "WARNING",
-      E = "ERROR",
-      F = "CRITICAL",
-      WARN = "WARNING",
-    }
-
-    function process_record(tag, timestamp, record)
-      local sev = record["severity"]
-      if sev and severity_map[sev] then
-        record["severity"] = severity_map[sev]
-      elseif not sev then
-        record["severity"] = "INFO"
-      end
-      record["logging.googleapis.com/labels"] = {
-        benchmark = "{{ .Env.BENCH_NAME }}",
-        collector = "fluentbit",
-      }
-      return 2, timestamp, record
-    end
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -141,8 +90,15 @@ spec:
       automountServiceAccountToken: true
       containers:
       - name: fluentbit
-        image: fluent/fluent-bit:3.2
+        image: fluent/fluent-bit:5.2.1
         command: ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/fluent-bit.yaml"]
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "128Mi"
+          limits:
+            cpu: "2"
+            memory: "1Gi"
         ports:
         - name: fb-ins
           containerPort: 2020
@@ -170,7 +126,9 @@ spec:
           path: /var/log/prombenchy-logs/{{ .Env.BENCH_NAME }}
           type: DirectoryOrCreate
       - name: state
-        emptyDir: {}
+        hostPath:
+          path: /var/lib/prombenchy-state/{{ .Env.BENCH_NAME }}
+          type: DirectoryOrCreate
       tolerations:
       - effect: NoExecute
         operator: Exists

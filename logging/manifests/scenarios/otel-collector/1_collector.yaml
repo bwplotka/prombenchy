@@ -14,16 +14,26 @@ metadata:
 data:
   collector.yaml: |
     extensions:
-      googleclientauth: {}
+      google_client_auth: {}
       health_check:
         endpoint: 0.0.0.0:13133
+      file_storage:
+        directory: /var/lib/otelcol/state
+        create_directory: true
+        timeout: 10s
+        compaction:
+          directory: /var/lib/otelcol/state
+          on_start: true
+          on_rebound: true
 
     receivers:
-      filelog:
+      file_log:
         include:
           - /var/log/bench/workload.log
         start_at: beginning
         include_file_path: false
+        include_file_name: false
+        storage: file_storage
         operators:
           - type: regex_parser
             id: containerd
@@ -35,6 +45,12 @@ data:
           - type: move
             from: attributes.message
             to: body
+          - type: remove
+            field: attributes.time
+          - type: remove
+            field: attributes.stream
+          - type: remove
+            field: attributes.logtag
 
     processors:
       resource:
@@ -70,30 +86,31 @@ data:
             value: "loggen"
             action: upsert
       batch:
-        send_batch_size: 1000
+        send_batch_size: 2000
         send_batch_max_size: 2000
         timeout: 1s
 
     exporters:
-      otlp:
+      otlp_grpc:
         endpoint: telemetry.googleapis.com:443
         compression: gzip
         auth:
-          authenticator: googleclientauth
+          authenticator: google_client_auth
 
     service:
       extensions:
-        - googleclientauth
+        - google_client_auth
         - health_check
+        - file_storage
       pipelines:
         logs:
           receivers:
-            - filelog
+            - file_log
           processors:
             - resource
             - batch
           exporters:
-            - otlp
+            - otlp_grpc
       telemetry:
         metrics:
           readers:
@@ -125,11 +142,25 @@ spec:
     spec:
       serviceAccountName: collector
       automountServiceAccountToken: true
+      initContainers:
+      - name: init-state
+        image: gke.gcr.io/gke-distroless/bash:20220419
+        command: ["/bin/bash", "-c", "mkdir -p /var/lib/otelcol/state && chmod 0777 /var/lib/otelcol/state"]
+        volumeMounts:
+        - name: state
+          mountPath: /var/lib/otelcol/state
       containers:
       - name: otel-collector
-        image: otel/opentelemetry-collector-contrib:0.123.0
+        image: otel/opentelemetry-collector-contrib:0.166.0
         args:
           - "--config=/conf/collector.yaml"
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "128Mi"
+          limits:
+            cpu: "2"
+            memory: "1Gi"
         ports:
         - name: prom-ins
           containerPort: 8888
@@ -150,6 +181,8 @@ spec:
         - name: bench-logs
           mountPath: /var/log/bench
           readOnly: true
+        - name: state
+          mountPath: /var/lib/otelcol/state
       volumes:
       - name: config
         configMap:
@@ -157,6 +190,10 @@ spec:
       - name: bench-logs
         hostPath:
           path: /var/log/prombenchy-logs/{{ .Env.BENCH_NAME }}
+          type: DirectoryOrCreate
+      - name: state
+        hostPath:
+          path: /var/lib/prombenchy-state/{{ .Env.BENCH_NAME }}
           type: DirectoryOrCreate
       tolerations:
       - effect: NoExecute

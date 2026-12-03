@@ -2,16 +2,24 @@
 
 Logging benchmark suite mirroring the root metrics `prombenchy` setup on a dedicated GKE cluster (`bwplotka-logbench` by default, with GKE built-in `--logging=NONE` so system `fluentbit-gke` does not interfere).
 
-Each scenario runs on its own dedicated `n2-highmem-8` node pool with:
-- A deterministic Go log generator (`tools/loggen`) writing realistic GKE containerd CRI-formatted mixed JSON, glog, and plain log lines to `/var/log/bench/workload.log` at a configurable rate (`LOGGEN_RATE_MBPS`, default `5` MB/s, tunable to `20` MB/s).
-- A single collector DaemonSet tailing `/var/log/bench/workload.log`, parsing containerd CRI framing, attaching GCP `k8s_container` metadata, and exporting logs to Google Cloud (`logging.googleapis.com` or `telemetry.googleapis.com:443`).
-- Core Prometheus + Parca + kube-state-metrics in `core` namespace (shared from `../manifests/core`) collecting cAdvisor CPU, working set memory, RSS, wire egress, and collector self-metrics.
+Each scenario runs on its own dedicated `n2-highmem-8` node pool with identical container resource requests/limits (`500m`/`2` CPU, `128Mi`/`1Gi` memory), durable hostPath state directories, and gzip compression enabled:
+- A deterministic Go log generator (`tools/loggen`) writing realistic-entropy containerd CRI-formatted mixed JSON, glog, and plain log lines to `/var/log/bench/workload.log` at a configurable rate (`LOGGEN_RATE_MBPS`, default `5` MB/s). Core Prometheus scrapes `loggen` (`loggen_lines_total`, `loggen_bytes_total`) to record exact offered load.
+- A single collector DaemonSet tailing `/var/log/bench/workload.log`, stripping containerd CRI framing (`timestamp`, `stream`, `message` -> `body`), attaching static `k8s_container` metadata, persisting offsets to a durable `hostPath` state directory, and exporting gzip-compressed logs to Google Cloud (`logging.googleapis.com` or `telemetry.googleapis.com:443`).
+- Core Prometheus + Parca + kube-state-metrics in `core` namespace (shared from `../manifests/core`) collecting full-container cAdvisor CPU, working set memory, RSS, wire egress, `loggen` offered load, and collector self-metrics.
 
 ## Scenarios
 
-- `manifests/scenarios/fluentbit`: C Fluent Bit v3.2 configured in GKE Node Logging V3 style (`tail` + `containerd`/`glog`/`json` parsers + per-record Lua normalization + `out_stackdriver` to GCP Cloud Logging).
-- `manifests/scenarios/otap-rust`: Rust OTAP Dataflow Engine (`df_engine` from `open-telemetry/otel-arrow` PR #4945 with `--features experimental-filelog,gcp-auth`) running `filelog` -> `log_parser` -> `attribute` -> `batch` -> `otlp_grpc` (`telemetry.googleapis.com:443`).
-- `manifests/scenarios/otel-collector`: Go OpenTelemetry Collector Contrib running `filelog` (CRI regex parser) -> `resource` -> `batch` -> `otlp` (`telemetry.googleapis.com:443` via `googleclientauth`).
+- `manifests/scenarios/fluentbit`: C Fluent Bit 5.2 (`tail` + `containerd` parser + SQLite offset DB + `out_stackdriver` with `compress: gzip` to GCP Cloud Logging).
+- `manifests/scenarios/otap-rust`: Rust OTAP Dataflow Engine (`df_engine` from `open-telemetry/otel-arrow` PR #4945 with `--features experimental-filelog,gcp-auth`) running `filelog` (durable WAL checkpoint) -> `log_parser` (CRI regex) -> `attribute` -> `batch` -> `otlp_grpc` (`compression: gzip` to `telemetry.googleapis.com:443`).
+- `manifests/scenarios/otel-collector`: Go OpenTelemetry Collector Contrib 0.166.0 running `filelog` (CRI regex parser + `file_storage` offset persistence) -> `resource` -> `batch` -> `otlp` (`compression: gzip` to `telemetry.googleapis.com:443` via `googleclientauth`).
+
+## Known Upstream `otel-arrow` Limitations
+
+The benchmark pipeline is aligned to the common subset supported by `open-telemetry/otel-arrow` PR #4945 today. The following production node-logging capabilities are not yet supported in `otel-arrow` and remain upstream work:
+- **Log rotation & multi-file/glob discovery**: `experimental-filelog` only accepts a single literal file path (`follow_symlinks: false`), parks discovery permanently after admitting that file, and rejects `rotation.on_truncate: read_new`. Kubelet-style log rotation (10 MiB x 5 files) and `/var/log/containers/*.log` globbing cannot be benchmarked against `otap-rust` yet.
+- **Single-core & single-in-flight filelog batching**: `filelog` requires `num_cores == 1` and holds reads until the single in-flight batch is Acked downstream. Sustaining 5 MB/s over WAN RTT requires large receiver batches (`batch.max_records: 8192`) until multi-in-flight pipelining is implemented.
+- **Structured body parsing & K8s metadata enrichment**: `log_parser` maps only `body`, `timestamp`, and `severity` (no arbitrary JSON-to-attributes/map unpacking or conditional JSON/glog fallback), and there is no `k8sattributes` processor for dynamic pod metadata.
+- **CRI partial-line (`P`) reassembly with idle flush**: `framing.force_flush_period` must currently be `0s`.
 
 ## Usage
 

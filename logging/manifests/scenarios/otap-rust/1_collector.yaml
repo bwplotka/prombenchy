@@ -43,6 +43,14 @@ data:
                   start_at: beginning
                   framing:
                     force_flush_period: 0s
+                  limits:
+                    max_read_bytes_per_turn: 4194304
+                  batch:
+                    max_records: 8000
+                    max_bytes: 8388608
+                    max_flush_period: 250ms
+                  checkpoint:
+                    sync_interval: 1s
               parser:
                 type: urn:otel:processor:log_parser
                 config:
@@ -100,10 +108,10 @@ data:
               batch:
                 type: urn:otel:processor:batch
                 config:
-                  max_batch_duration: 1s
+                  max_batch_duration: 100ms
                   format: preserve
                   otap:
-                    min_size: 1000
+                    min_size: 2000
                     max_size: 2000
                     sizer: items
               exporter:
@@ -147,16 +155,30 @@ spec:
     spec:
       serviceAccountName: collector
       automountServiceAccountToken: true
+      initContainers:
+      - name: init-state
+        image: gke.gcr.io/gke-distroless/bash:20220419
+        command: ["/bin/bash", "-c", "mkdir -p /var/lib/otap/state && chown 1000:1000 /var/lib/otap/state && chmod 0700 /var/lib/otap/state"]
+        securityContext:
+          runAsUser: 0
+          runAsNonRoot: false
+        volumeMounts:
+        - name: state
+          mountPath: /var/lib/otap/state
       containers:
       - name: otap-collector
-        image: gcr.io/{{ .Env.PROJECT_ID }}/otap-df-engine:filelog-gcp-auth-v0.1.0
+        image: gcr.io/{{ .Env.PROJECT_ID }}/otap-df-engine:filelog-gcp-auth-v0.2.0
         args:
           - "--config=/conf/config.yaml"
           - "--num-cores=1"
           - "--http-admin-bind=0.0.0.0:8888"
-        env:
-        - name: MALLOC_CONF
-          value: "prof:true,prof_active:true,lg_prof_sample:19"
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "128Mi"
+          limits:
+            cpu: "2"
+            memory: "1Gi"
         volumeMounts:
         - name: otap-collector-config
           mountPath: /conf
@@ -164,6 +186,8 @@ spec:
         - name: bench-logs
           mountPath: /var/log/bench
           readOnly: true
+        - name: state
+          mountPath: /var/lib/otap/state
         ports:
         - name: otap-ins
           containerPort: 8888
@@ -191,6 +215,10 @@ spec:
       - name: bench-logs
         hostPath:
           path: /var/log/prombenchy-logs/{{ .Env.BENCH_NAME }}
+          type: DirectoryOrCreate
+      - name: state
+        hostPath:
+          path: /var/lib/prombenchy-state/{{ .Env.BENCH_NAME }}
           type: DirectoryOrCreate
       tolerations:
       - effect: NoExecute

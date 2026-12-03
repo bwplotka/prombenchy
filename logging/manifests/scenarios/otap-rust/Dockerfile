@@ -1,6 +1,6 @@
 # Build from open-telemetry/otel-arrow PR #4945 (experimental-filelog + gcp-auth):
 #   docker build -f logging/manifests/scenarios/otap-rust/Dockerfile \
-#     -t gcr.io/gpe-test-1/otap-df-engine:filelog-gcp-auth-v0.1.0 /path/to/otel-arrow
+#     -t gcr.io/gpe-test-1/otap-df-engine:filelog-gcp-auth-v0.2.0 /path/to/otel-arrow
 FROM rust:1.96-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*
