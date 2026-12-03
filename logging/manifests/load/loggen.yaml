@@ -33,14 +33,14 @@ spec:
           mountPath: /var/log/bench
       containers:
       - name: loggen
-        image: gcr.io/{{ .Env.PROJECT_ID }}/prombenchy-loggen:v0.1.0
+        image: gcr.io/{{ .Env.PROJECT_ID }}/prombenchy-loggen:v0.2.0
         args:
         - "--output=/var/log/bench/workload.log"
         - "--rate-mbps={{ .Env.LOGGEN_RATE_MBPS }}"
         - "--max-gb=100"
         - "--listen=:9100"
         ports:
-        - name: metrics
+        - name: metrics-ins
           containerPort: 9100
         volumeMounts:
         - name: bench-logs

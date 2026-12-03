@@ -103,7 +103,7 @@ data:
       relabel_configs:
       - action: keep
         source_labels: [__meta_kubernetes_pod_label_app]
-        regex: parca|prometheus|collector
+        regex: parca|prometheus|collector|loggen
       - action: replace
         source_labels: [__meta_kubernetes_pod_label_app]
         target_label: job

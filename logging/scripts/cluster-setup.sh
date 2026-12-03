@@ -60,6 +60,7 @@ for ROLE in \
   gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
     --member="serviceAccount:${SA}@${PROJECT_ID}.iam.gserviceaccount.com" \
     --role="${ROLE}" \
+    --condition=None \
     --quiet >/dev/null
 done
 

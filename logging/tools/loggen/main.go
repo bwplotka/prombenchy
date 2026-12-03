@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,17 +18,213 @@ import (
 	"time"
 )
 
-// Realistic GKE containerd CRI payloads matching the mix of JSON, glog, and
-// plain text lines parsed by GKE's Fluent Bit pipeline.
-var payloadTemplates = []string{
-	`{"level":"INFO","severity":"INFO","msg":"handled HTTP request","method":"GET","path":"/api/v1/orders/847291","status":200,"latency_ms":12.4,"service":"checkout","pod":"checkout-7d9f8b4c9-x2k9p","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","bytes_sent":1482}`,
-	`{"level":"INFO","severity":"INFO","msg":"cache lookup hit","cache":"redis-session","key_prefix":"sess:v2","ttl_sec":1800,"service":"auth-proxy","pod":"auth-proxy-5b8d9c7f6-m4n2q","region":"us-central1","attempt":1,"duration_us":420}`,
-	`{"level":"WARN","severity":"WARNING","msg":"upstream retry scheduled","upstream":"payments.prod.svc.cluster.local:8080","attempt":2,"backoff_ms":250,"err":"context deadline exceeded","service":"checkout","pod":"checkout-7d9f8b4c9-x2k9p","http_status":504}`,
-	`{"level":"ERROR","severity":"ERROR","msg":"failed to commit transaction","db":"orders-primary","code":"40001","retryable":true,"service":"order-writer","pod":"order-writer-6f4c8d9b2-r9t1v","tx_id":"tx-99281736","duration_ms":88.7}`,
-	`I1130 16:00:01.123456       1 controller.go:248] Reconciled pod default/checkout-7d9f8b4c9-x2k9p in 4.2ms (generation=12, ready=true, containers=2)`,
-	`W1130 16:00:01.234567       1 reflector.go:535] watch of *v1.Endpoints ended with: an error on the server ("unable to decode an event from the watch stream: context canceled") has prevented the request from succeeding`,
-	`I1130 16:00:01.345678       1 pod_workers.go:1298] "SyncPod exit" pod="default/order-writer-6f4c8d9b2-r9t1v" podUID="9a8b7c6d-5e4f-3a2b-1c0d-ef1234567890" isTerminal=false`,
-	`2026/11/30 16:00:01 [INFO] worker-pool: completed batch job_id=batch-449182 items=256 elapsed=18.3ms queue_depth=4`,
+var (
+	services    = []string{"checkout", "auth-proxy", "order-writer", "inventory", "payments", "catalog", "shipping", "search-api"}
+	methods     = []string{"GET", "POST", "PUT", "DELETE", "PATCH"}
+	httpPaths   = []string{"/api/v1/orders/", "/api/v2/users/", "/api/v1/cart/", "/api/v1/payments/", "/api/v2/items/", "/api/v1/shipments/"}
+	statuses    = []int{200, 200, 200, 201, 204, 400, 404, 429, 500, 503, 504}
+	caches      = []string{"redis-session", "memcached-catalog", "redis-ratelimit", "local-lru"}
+	regions     = []string{"us-central1", "us-east1", "europe-west1", "asia-east1"}
+	errorsList  = []string{"context deadline exceeded", "connection reset by peer", "EOF", "tls handshake timeout", "upstream unavailable", "too many requests"}
+	glogFiles   = []string{"controller.go", "reflector.go", "pod_workers.go", "kubelet.go", "scheduler.go", "endpoint_controller.go"}
+	k8sKinds    = []string{"*v1.Endpoints", "*v1.Pod", "*v1.Service", "*v1.ConfigMap", "*v1.Node", "*discoveryv1.EndpointSlice"}
+	workerPools = []string{"worker-pool", "ingest-worker", "compactor", "notifier", "index-builder", "billing-sync"}
+)
+
+func appendHex(dst []byte, rng *rand.Rand, nBytes int) []byte {
+	var raw [16]byte
+	for i := 0; i < nBytes; i += 8 {
+		v := rng.Uint64()
+		for j := 0; j < 8 && i+j < nBytes; j++ {
+			raw[i+j] = byte(v >> (8 * j))
+		}
+	}
+	var enc [32]byte
+	n := hex.Encode(enc[:], raw[:nBytes])
+	return append(dst, enc[:n]...)
+}
+
+// appendPayload writes a deterministic, realistic-entropy JSON, glog, or plain
+// log payload into dst so compression ratios reflect real production traffic
+// rather than static repeating templates.
+func appendPayload(dst []byte, rng *rand.Rand, seq uint64, now time.Time) []byte {
+	svc := services[rng.IntN(len(services))]
+	podHash := rng.Uint64() & 0xfffff
+	podSuffix := rng.Uint64() & 0xfffff
+	switch seq % 8 {
+	case 0:
+		dst = append(dst, `{"level":"INFO","severity":"INFO","msg":"handled HTTP request","method":"`...)
+		dst = append(dst, methods[rng.IntN(len(methods))]...)
+		dst = append(dst, `","path":"`...)
+		dst = append(dst, httpPaths[rng.IntN(len(httpPaths))]...)
+		dst = strconv.AppendUint(dst, rng.Uint64()%10_000_000, 10)
+		dst = append(dst, `?req=`...)
+		dst = appendHex(dst, rng, 6)
+		dst = append(dst, `","status":`...)
+		dst = strconv.AppendInt(dst, int64(statuses[rng.IntN(len(statuses))]), 10)
+		dst = append(dst, `,"latency_ms":`...)
+		dst = strconv.AppendFloat(dst, float64(rng.IntN(25000))/10.0, 'f', 1, 64)
+		dst = append(dst, `,"service":"`...)
+		dst = append(dst, svc...)
+		dst = append(dst, `","pod":"`...)
+		dst = append(dst, svc...)
+		dst = append(dst, '-')
+		dst = strconv.AppendUint(dst, podHash, 16)
+		dst = append(dst, '-')
+		dst = strconv.AppendUint(dst, podSuffix, 36)
+		dst = append(dst, `","trace_id":"`...)
+		dst = appendHex(dst, rng, 16)
+		dst = append(dst, `","span_id":"`...)
+		dst = appendHex(dst, rng, 8)
+		dst = append(dst, `","bytes_sent":`...)
+		dst = strconv.AppendInt(dst, int64(128+rng.IntN(65536)), 10)
+		dst = append(dst, `,"seq":`...)
+		dst = strconv.AppendUint(dst, seq, 10)
+		return append(dst, "}\n"...)
+	case 1:
+		dst = append(dst, `{"level":"INFO","severity":"INFO","msg":"cache lookup","cache":"`...)
+		dst = append(dst, caches[rng.IntN(len(caches))]...)
+		dst = append(dst, `","hit":`...)
+		if rng.IntN(4) != 0 {
+			dst = append(dst, "true"...)
+		} else {
+			dst = append(dst, "false"...)
+		}
+		dst = append(dst, `,"key":"sess:v2:`...)
+		dst = appendHex(dst, rng, 12)
+		dst = append(dst, `","ttl_sec":`...)
+		dst = strconv.AppendInt(dst, int64(60+rng.IntN(7200)), 10)
+		dst = append(dst, `,"service":"`...)
+		dst = append(dst, svc...)
+		dst = append(dst, `","region":"`...)
+		dst = append(dst, regions[rng.IntN(len(regions))]...)
+		dst = append(dst, `","client_ip":"10.`...)
+		dst = strconv.AppendInt(dst, int64(rng.IntN(256)), 10)
+		dst = append(dst, '.')
+		dst = strconv.AppendInt(dst, int64(rng.IntN(256)), 10)
+		dst = append(dst, '.')
+		dst = strconv.AppendInt(dst, int64(1+rng.IntN(254)), 10)
+		dst = append(dst, `","duration_us":`...)
+		dst = strconv.AppendInt(dst, int64(25+rng.IntN(9500)), 10)
+		dst = append(dst, `,"seq":`...)
+		dst = strconv.AppendUint(dst, seq, 10)
+		return append(dst, "}\n"...)
+	case 2:
+		dst = append(dst, `{"level":"WARN","severity":"WARNING","msg":"upstream retry scheduled","upstream":"`...)
+		dst = append(dst, services[rng.IntN(len(services))]...)
+		dst = append(dst, `.prod.svc.cluster.local:`...)
+		dst = strconv.AppendInt(dst, int64(8000+rng.IntN(1000)), 10)
+		dst = append(dst, `","attempt":`...)
+		dst = strconv.AppendInt(dst, int64(1+rng.IntN(5)), 10)
+		dst = append(dst, `,"backoff_ms":`...)
+		dst = strconv.AppendInt(dst, int64(50+rng.IntN(4000)), 10)
+		dst = append(dst, `,"err":"`...)
+		dst = append(dst, errorsList[rng.IntN(len(errorsList))]...)
+		dst = append(dst, `","req_id":"`...)
+		dst = appendHex(dst, rng, 12)
+		dst = append(dst, `","service":"`...)
+		dst = append(dst, svc...)
+		dst = append(dst, `","http_status":`...)
+		dst = strconv.AppendInt(dst, int64(500+rng.IntN(5)), 10)
+		dst = append(dst, `,"seq":`...)
+		dst = strconv.AppendUint(dst, seq, 10)
+		return append(dst, "}\n"...)
+	case 3:
+		dst = append(dst, `{"level":"ERROR","severity":"ERROR","msg":"failed to commit transaction","db":"orders-shard-`...)
+		dst = strconv.AppendInt(dst, int64(rng.IntN(32)), 10)
+		dst = append(dst, `","code":"`...)
+		dst = strconv.AppendInt(dst, int64(40000+rng.IntN(500)), 10)
+		dst = append(dst, `","retryable":`...)
+		if rng.IntN(2) == 0 {
+			dst = append(dst, "true"...)
+		} else {
+			dst = append(dst, "false"...)
+		}
+		dst = append(dst, `,"service":"`...)
+		dst = append(dst, svc...)
+		dst = append(dst, `","tx_id":"tx-`...)
+		dst = appendHex(dst, rng, 10)
+		dst = append(dst, `","user_id":"u-`...)
+		dst = strconv.AppendUint(dst, rng.Uint64()%100_000_000, 10)
+		dst = append(dst, `","duration_ms":`...)
+		dst = strconv.AppendFloat(dst, float64(rng.IntN(50000))/10.0, 'f', 1, 64)
+		dst = append(dst, `,"seq":`...)
+		dst = strconv.AppendUint(dst, seq, 10)
+		return append(dst, "}\n"...)
+	case 4:
+		dst = append(dst, 'I')
+		dst = now.UTC().AppendFormat(dst, "0102 15:04:05.000000")
+		dst = append(dst, "       1 "...)
+		dst = append(dst, glogFiles[rng.IntN(len(glogFiles))]...)
+		dst = append(dst, ':')
+		dst = strconv.AppendInt(dst, int64(10+rng.IntN(1800)), 10)
+		dst = append(dst, "] Reconciled pod default/"...)
+		dst = append(dst, svc...)
+		dst = append(dst, '-')
+		dst = strconv.AppendUint(dst, podHash, 16)
+		dst = append(dst, '-')
+		dst = strconv.AppendUint(dst, podSuffix, 36)
+		dst = append(dst, " in "...)
+		dst = strconv.AppendFloat(dst, float64(rng.IntN(5000))/10.0, 'f', 1, 64)
+		dst = append(dst, "ms (generation="...)
+		dst = strconv.AppendInt(dst, int64(1+rng.IntN(999)), 10)
+		dst = append(dst, ", rv="...)
+		dst = strconv.AppendUint(dst, rng.Uint64()%999_999_999, 10)
+		dst = append(dst, ") seq="...)
+		dst = strconv.AppendUint(dst, seq, 10)
+		return append(dst, '\n')
+	case 5:
+		dst = append(dst, 'W')
+		dst = now.UTC().AppendFormat(dst, "0102 15:04:05.000000")
+		dst = append(dst, "       1 reflector.go:"...)
+		dst = strconv.AppendInt(dst, int64(200+rng.IntN(600)), 10)
+		dst = append(dst, "] watch of "...)
+		dst = append(dst, k8sKinds[rng.IntN(len(k8sKinds))]...)
+		dst = append(dst, " ended with: "...)
+		dst = append(dst, errorsList[rng.IntN(len(errorsList))]...)
+		dst = append(dst, " (rv="...)
+		dst = strconv.AppendUint(dst, rng.Uint64()%999_999_999, 10)
+		dst = append(dst, ", watch_id="...)
+		dst = appendHex(dst, rng, 8)
+		dst = append(dst, ") seq="...)
+		dst = strconv.AppendUint(dst, seq, 10)
+		return append(dst, '\n')
+	case 6:
+		dst = append(dst, 'I')
+		dst = now.UTC().AppendFormat(dst, "0102 15:04:05.000000")
+		dst = append(dst, "       1 pod_workers.go:"...)
+		dst = strconv.AppendInt(dst, int64(800+rng.IntN(900)), 10)
+		dst = append(dst, `] "SyncPod exit" pod="ns-`...)
+		dst = strconv.AppendInt(dst, int64(rng.IntN(64)), 10)
+		dst = append(dst, '/')
+		dst = append(dst, svc...)
+		dst = append(dst, '-')
+		dst = strconv.AppendUint(dst, podHash, 16)
+		dst = append(dst, `" podUID="`...)
+		dst = appendHex(dst, rng, 16)
+		dst = append(dst, `" durationMs=`...)
+		dst = strconv.AppendInt(dst, int64(1+rng.IntN(4000)), 10)
+		dst = append(dst, " seq="...)
+		dst = strconv.AppendUint(dst, seq, 10)
+		return append(dst, '\n')
+	default:
+		dst = now.UTC().AppendFormat(dst, "2006/01/02 15:04:05")
+		dst = append(dst, " [INFO] "...)
+		dst = append(dst, workerPools[rng.IntN(len(workerPools))]...)
+		dst = append(dst, ": completed batch job_id=batch-"...)
+		dst = appendHex(dst, rng, 8)
+		dst = append(dst, " items="...)
+		dst = strconv.AppendInt(dst, int64(16+rng.IntN(4096)), 10)
+		dst = append(dst, " elapsed="...)
+		dst = strconv.AppendFloat(dst, float64(rng.IntN(10000))/10.0, 'f', 1, 64)
+		dst = append(dst, "ms queue_depth="...)
+		dst = strconv.AppendInt(dst, int64(rng.IntN(512)), 10)
+		dst = append(dst, " shard="...)
+		dst = strconv.AppendInt(dst, int64(rng.IntN(64)), 10)
+		dst = append(dst, " seq="...)
+		dst = strconv.AppendUint(dst, seq, 10)
+		return append(dst, '\n')
+	}
 }
 
 func main() {
@@ -88,6 +286,9 @@ func main() {
 
 	var seq uint64
 	var debt float64
+	// Fixed-seed PRNG ensures every benchmark scenario receives the exact same
+	// high-entropy byte stream for fair compression and parser comparisons.
+	rng := rand.New(rand.NewPCG(42, 1337))
 	// Preallocate line buffer to avoid per-line allocations on the hot path.
 	buf := make([]byte, 0, 512)
 	var tsBuf [64]byte
@@ -108,7 +309,6 @@ func main() {
 			var written int64
 			var lines uint64
 			for debt >= 1 {
-				tmpl := payloadTemplates[seq%uint64(len(payloadTemplates))]
 				stream := "stdout"
 				if seq%8 == 3 {
 					stream = "stderr"
@@ -118,17 +318,7 @@ func main() {
 				buf = append(buf, ' ')
 				buf = append(buf, stream...)
 				buf = append(buf, " F "...)
-				if tmpl[len(tmpl)-1] == '}' {
-					buf = append(buf, tmpl[:len(tmpl)-1]...)
-					buf = append(buf, `,"seq":`...)
-					buf = strconv.AppendUint(buf, seq, 10)
-					buf = append(buf, "}\n"...)
-				} else {
-					buf = append(buf, tmpl...)
-					buf = append(buf, " seq="...)
-					buf = strconv.AppendUint(buf, seq, 10)
-					buf = append(buf, '\n')
-				}
+				buf = appendPayload(buf, rng, seq, now)
 
 				n, err := writer.Write(buf)
 				if err != nil {
