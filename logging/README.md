@@ -9,9 +9,10 @@ Each scenario runs on its own dedicated `n2-highmem-8` node pool with identical 
 
 ## Scenarios
 
-- `manifests/scenarios/fluentbit`: C Fluent Bit 5.2 (`tail` + `containerd` parser + SQLite offset DB + `out_stackdriver` with `compress: gzip` to GCP Cloud Logging).
+- `manifests/scenarios/fluentbit`: C Fluent Bit 5.2 (`tail` + `containerd` parser + SQLite offset DB + `out_stackdriver` with `compress: gzip` to GCP Cloud Logging) — apples-to-apples CRI-only baseline.
 - `manifests/scenarios/otap-rust`: Rust OTAP Dataflow Engine (`df_engine` from `open-telemetry/otel-arrow` PR #4945 with `--features experimental-filelog,gcp-auth`) running `filelog` (durable WAL checkpoint) -> `log_parser` (CRI regex) -> `attribute` -> `batch` -> `otlp_grpc` (`compression: gzip` to `telemetry.googleapis.com:443`).
-- `manifests/scenarios/otel-collector`: Go OpenTelemetry Collector Contrib 0.166.0 running `filelog` (CRI regex parser + `file_storage` offset persistence) -> `resource` -> `batch` -> `otlp` (`compression: gzip` to `telemetry.googleapis.com:443` via `googleclientauth`).
+- `manifests/scenarios/otel-collector`: Go OpenTelemetry Collector Contrib 0.166.0 running `file_log` (CRI regex parser + `file_storage` offset persistence) -> `resource` -> `batch` -> `otlp_grpc` (`compression: gzip` to `telemetry.googleapis.com:443` via `google_client_auth`).
+- `manifests/scenarios/fluentbit-gke-prod`: Production GKE 1.37 reference (`gke-release/fluent-bit:v4.2.8-gke.10` + `gke-release/fluentbit-lua-filters:20260915_2303_RC0`) running the full GKE filter chain (`multiline` Go + `glog`/`tsl_tf_cpp`/`json` parsers + `modify` + `kubernetes` filter + real GKE `parser.lua` `processRecord` + `out_stackdriver` without gzip). Not directly comparable on per-record work to the CRI-only baseline; measures the real production GKE agent cost on the same log stream.
 
 ## Known Upstream `otel-arrow` Limitations
 
@@ -30,9 +31,10 @@ cd logging
 make cluster-setup CLUSTER_NAME=bwplotka-logbench
 
 # 2. Start scenarios in parallel (each gets an isolated node pool and namespace).
-make start CLUSTER_NAME=bwplotka-logbench BENCH_NAME=fluentbit      SCENARIO=./manifests/scenarios/fluentbit      LOGGEN_RATE_MBPS=5
-make start CLUSTER_NAME=bwplotka-logbench BENCH_NAME=otap-rust      SCENARIO=./manifests/scenarios/otap-rust      LOGGEN_RATE_MBPS=5
-make start CLUSTER_NAME=bwplotka-logbench BENCH_NAME=otel-collector SCENARIO=./manifests/scenarios/otel-collector LOGGEN_RATE_MBPS=5
+make start CLUSTER_NAME=bwplotka-logbench BENCH_NAME=fluentbit          SCENARIO=./manifests/scenarios/fluentbit          LOGGEN_RATE_MBPS=5
+make start CLUSTER_NAME=bwplotka-logbench BENCH_NAME=otap-rust          SCENARIO=./manifests/scenarios/otap-rust          LOGGEN_RATE_MBPS=5
+make start CLUSTER_NAME=bwplotka-logbench BENCH_NAME=otel-collector     SCENARIO=./manifests/scenarios/otel-collector     LOGGEN_RATE_MBPS=5
+make start CLUSTER_NAME=bwplotka-logbench BENCH_NAME=fluentbit-gke-prod SCENARIO=./manifests/scenarios/fluentbit-gke-prod LOGGEN_RATE_MBPS=5
 
 # 3. Stop scenarios or destroy the cluster when done.
 make stop CLUSTER_NAME=bwplotka-logbench BENCH_NAME=fluentbit SCENARIO=./manifests/scenarios/fluentbit

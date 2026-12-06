@@ -1,0 +1,265 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: collector
+  namespace: {{ .Env.BENCH_NAME }}
+  annotations:
+    iam.gke.io/gcp-service-account: gmp-prombench@{{ .Env.PROJECT_ID }}.iam.gserviceaccount.com
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Env.BENCH_NAME }}-k8s-filter
+rules:
+- apiGroups: [""]
+  resources: ["namespaces", "pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Env.BENCH_NAME }}-k8s-filter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Env.BENCH_NAME }}-k8s-filter
+subjects:
+- kind: ServiceAccount
+  name: collector
+  namespace: {{ .Env.BENCH_NAME }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluentbit-gke-prod-config
+  namespace: {{ .Env.BENCH_NAME }}
+data:
+  fluent-bit.yaml: |
+    service:
+      Flush:           5
+      Grace:           30
+      Log_Level:       info
+      Daemon:          off
+      Parsers_File:    parsers.conf
+      HTTP_Server:     On
+      HTTP_Listen:     0.0.0.0
+      HTTP_Port:       2020
+      Health_Check:    On
+      Coro_Stack_Size: 65024
+
+    pipeline:
+      inputs:
+        - name:              tail
+          Alias:             bench_containers
+          Tag:               kube_{{ .Env.BENCH_NAME }}_loggen_loggen
+          Path:              /var/log/bench/workload.log
+          DB:                /var/lib/fluentbit/flb_bench.db
+          Parser:            containerd
+          Threaded:          On
+          Buffer_Chunk_Size: 1MB
+          Buffer_Max_Size:   1MB
+          Mem_Buf_Limit:     100MB
+          Skip_Long_Lines:   On
+          Refresh_Interval:  1
+          Read_from_Head:    True
+          File_Cache_Advise: false
+
+      filters:
+        - name:                    multiline
+          Match:                   kube_*
+          buffer:                  True
+          emitter_mem_buf_limit:   100MB
+          flush_ms:                500
+          multiline.key_content:   message
+          emitter_name:            bench_container_logs_multiline
+          multiline.parser:        go
+
+        - name:         modify
+          Match:        '*'
+          Hard_rename:  log message
+
+        - name:         parser
+          Match:        kube_*
+          Key_Name:     message
+          Reserve_Data: On
+          Parser:       glog
+          Parser:       tsl_tf_cpp
+          Parser:       json
+
+        - name:         modify
+          Match:        kube_*
+          Copy:         level severity
+
+        - name:                kubernetes
+          Match:               kube_*
+          Kube_URL:            https://kubernetes.default.svc:443
+          Kube_CA_File:        /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          Kube_Token_File:     /var/run/secrets/kubernetes.io/serviceaccount/token
+          Kube_Tag_Prefix:     kube_
+          Kube_Meta_Cache_TTL: 30
+          DNS_Retries:         3
+          DNS_Wait_Time:       10
+          Buffer_Size:         12MB
+          Labels:              On
+          Annotations:         Off
+          Owner_References:    On
+          Regex_Parser:        k8s-filter-tag-parser
+
+        # Exact GKE 1.37 per-record Lua filter (loaded from gke-release/fluentbit-lua-filters).
+        - name:         lua
+          Alias:        parser
+          Match:        '*'
+          Script:       /fluent-bit/lua-filters/parser.lua
+          Call:         processRecord
+
+      outputs:
+        - name:                          stackdriver
+          Alias:                         node-logging-k8s-container
+          Match_Regex:                   kube_.*
+          Resource:                      k8s_container
+          k8s_cluster_name:              {{ .Env.CLUSTER_NAME }}
+          k8s_cluster_location:          {{ .Env.ZONE }}
+          severity_key:                  severity
+          http_request_key:              httpRequest
+          text_payload_key:              textPayload
+          trace_sampled_key:             "logging.googleapis.com/trace_sampled"
+          export_to_project_id:          {{ .Env.PROJECT_ID }}
+          cloud_logging_base_url:        https://logging.googleapis.com:443
+          workers:                       1
+          Retry_Limit:                   3
+          tls:                           On
+
+  parsers.conf: |
+    [PARSER]
+        Name              containerd
+        Format            regex
+        Regex             ^(?<time>[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2}))\s+(?<stream>stdout|stderr)\s+(F|P)\s+(?<message>.*)$
+        Time_Key          time
+        Reserve_Data      On
+        Time_Format       %Y-%m-%dT%H:%M:%S.%L%z
+        Skip_Empty_Values false
+
+    [PARSER]
+        Name              json
+        Format            json
+
+    [PARSER]
+        Name              glog
+        Format            regex
+        Regex             ^(?<severity>\w)\d{4}?\d{4} [^\s]*\s+(?<pid>\d+)\s+(?<source_file>[^ \]]+)\:(?<source_line>\d+)\]\s(?<message>.*)$
+
+    [PARSER]
+        Name              tsl_tf_cpp
+        Format            regex
+        Regex             ^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}:\s+(?<severity>[IWEF])\s+(?<source_file>[^\s:]+):(?<source_line>\d+)\]\s+(?<message>.*)$
+
+    [PARSER]
+        Name              k8s-filter-tag-parser
+        Format            regex
+        Regex             ^(?<namespace_name>[^_.]+)_(?<pod_name>[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*)_(?<container_name>[^.]+)$
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: collector
+  namespace: {{ .Env.BENCH_NAME }}
+  labels:
+    benchmark: {{ .Env.BENCH_NAME }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: collector
+  template:
+    metadata:
+      labels:
+        app: collector
+        app.kubernetes.io/name: collector
+        benchmark: {{ .Env.BENCH_NAME }}
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
+        prometheus.io/path: /api/v1/metrics/prometheus
+    spec:
+      serviceAccountName: collector
+      automountServiceAccountToken: true
+      initContainers:
+      - name: load-lua-filters
+        image: us-central1-artifactregistry.gcr.io/gke-release/gke-release/fluentbit-lua-filters:20260915_2303_RC0
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -e
+          /lua_filters/main --gce_metadata_file=/fluent-bit/lua-filters/gce-metadata.data
+          cp /lua_filters/parser.lua /fluent-bit/lua-filters/parser.lua
+          cp /lua_filters/rate_limiter.lua /fluent-bit/lua-filters/rate_limiter.lua
+          cp /lua_filters/json.lua /fluent-bit/lua-filters/json.lua
+        volumeMounts:
+        - name: lua-filters-volume
+          mountPath: /fluent-bit/lua-filters/
+      containers:
+      - name: fluentbit
+        image: us-central1-artifactregistry.gcr.io/gke-release/gke-release/fluent-bit:v4.2.8-gke.10
+        command: ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/fluent-bit.yaml"]
+        env:
+        - name: RESOURCE_MODEL
+          value: "k8s"
+        - name: TAG_DELIMITER
+          value: "_"
+        - name: GCE_METADATA_FILE
+          value: "/fluent-bit/lua-filters/gce-metadata.data"
+        - name: SYSTEM_NAMESPACE_LIST
+          value: "kube-system,istio-system,knative-serving,gke-system,config-management-system,gmp-system"
+        - name: SYSTEM_NAMESPACE_DELIMITER
+          value: ","
+        - name: STREAM_AS_LOG_NAME
+          value: "true"
+        - name: METADATA_SERVER
+          value: "http://metadata.google.internal"
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "128Mi"
+          limits:
+            cpu: "2"
+            memory: "1Gi"
+        ports:
+        - name: fb-ins
+          containerPort: 2020
+        livenessProbe:
+          httpGet:
+            path: /api/v1/health
+            port: 2020
+          initialDelaySeconds: 15
+          periodSeconds: 30
+        volumeMounts:
+        - name: config
+          mountPath: /fluent-bit/etc
+          readOnly: true
+        - name: lua-filters-volume
+          mountPath: /fluent-bit/lua-filters/
+        - name: bench-logs
+          mountPath: /var/log/bench
+          readOnly: true
+        - name: state
+          mountPath: /var/lib/fluentbit
+      volumes:
+      - name: config
+        configMap:
+          name: fluentbit-gke-prod-config
+      - name: lua-filters-volume
+        emptyDir: {}
+      - name: bench-logs
+        hostPath:
+          path: /var/log/prombenchy-logs/{{ .Env.BENCH_NAME }}
+          type: DirectoryOrCreate
+      - name: state
+        hostPath:
+          path: /var/lib/prombenchy-state/{{ .Env.BENCH_NAME }}
+          type: DirectoryOrCreate
+      tolerations:
+      - effect: NoExecute
+        operator: Exists
+      - effect: NoSchedule
+        operator: Exists
+      nodeSelector:
+        role: {{ .Env.BENCH_NAME }}-work
