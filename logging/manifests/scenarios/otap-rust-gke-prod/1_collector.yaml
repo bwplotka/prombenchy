@@ -51,9 +51,10 @@ data:
                   limits:
                     max_read_bytes_per_turn: 524288
                   batch:
-                    max_records: 8000
-                    max_bytes: 8388608
+                    max_records: 1000
+                    max_bytes: 2097152
                     max_flush_period: 250ms
+                    max_in_flight: 8
                   checkpoint:
                     sync_interval: 1s
               cri_parser:
@@ -264,7 +265,7 @@ spec:
           mountPath: /var/lib/otap/state
       containers:
       - name: otap-collector
-        image: gcr.io/{{ .Env.PROJECT_ID }}/otap-df-engine:filelog-gcp-auth-v0.2.0
+        image: gcr.io/{{ .Env.PROJECT_ID }}/otap-df-engine:filelog-gcp-auth-future-v0.3.0
         args:
           - "--config=/conf/config.yaml"
           - "--num-cores=1"
