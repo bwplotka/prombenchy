@@ -32,6 +32,9 @@ data:
           - action: keep
             source_labels: [__meta_kubernetes_pod_container_name]
             regex: prometheus|otel-collector|otap-collector
+          - action: drop
+            source_labels: [__meta_kubernetes_pod_container_port_name]
+            regex: health
           - action: replace 
             source_labels: [__meta_kubernetes_pod_label_app]
             target_label: job
