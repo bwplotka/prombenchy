@@ -14,7 +14,7 @@ metadata:
 data:
   fluent-bit.yaml: |
     service:
-      Flush:           1
+      Flush:           {{ .Env.FLUSH_INTERVAL_SEC }}
       Grace:           30
       Log_Level:       info
       Daemon:          off
@@ -29,13 +29,13 @@ data:
       inputs:
         - name:              tail
           Alias:             bench_containers
-          Tag:               k8s_container.{{ .Env.BENCH_NAME }}.loggen.loggen
+          Tag:               k8s_container.{{ .Env.BENCH_NAME }}.loggen-0.loggen
           Path:              /var/log/bench/workload.log
           DB:                /var/lib/fluentbit/flb_bench.db
           Parser:            containerd
           Threaded:          On
           Buffer_Chunk_Size: 1MB
-          Buffer_Max_Size:   1MB
+          Buffer_Max_Size:   20MB
           Mem_Buf_Limit:     10MB
           Skip_Long_Lines:   On
           Refresh_Interval:  1
