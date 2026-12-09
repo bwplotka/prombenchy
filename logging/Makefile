@@ -2,6 +2,7 @@ include ../.bingo/Variables.mk
 
 CLUSTER_NAME?=bwplotka-logbench
 LOGGEN_RATE_MBPS?=5
+FLUSH_INTERVAL_SEC?=1
 
 .PHONY: help
 help: ## Display this help and any documented user-facing targets.
@@ -26,8 +27,8 @@ cluster-destroy: check-deps ## Tear down the logging benchmarking GKE cluster.
 start: check-deps ## Start a logging benchmark scenario on the logging cluster.
 	@test -n "$(BENCH_NAME)" || (echo "BENCH_NAME variable is not set" ; exit 1)
 	@test -n "$(SCENARIO)" || (echo "SCENARIO variable is not set" ; exit 1)
-	@echo "## Starting logging benchmark $(BENCH_NAME) with scenario $(SCENARIO) at $(LOGGEN_RATE_MBPS) MB/s"
-	LOGGEN_RATE_MBPS=$(LOGGEN_RATE_MBPS) bash ./scripts/bench-start.sh $(BENCH_NAME) $(SCENARIO) $(CLUSTER_NAME)
+	@echo "## Starting logging benchmark $(BENCH_NAME) with scenario $(SCENARIO) at $(LOGGEN_RATE_MBPS) MB/s (flush=$(FLUSH_INTERVAL_SEC)s)"
+	LOGGEN_RATE_MBPS=$(LOGGEN_RATE_MBPS) FLUSH_INTERVAL_SEC=$(FLUSH_INTERVAL_SEC) bash ./scripts/bench-start.sh $(BENCH_NAME) $(SCENARIO) $(CLUSTER_NAME)
 
 .PHONY: stop
 stop: check-deps ## Stop a logging benchmark scenario on the logging cluster.

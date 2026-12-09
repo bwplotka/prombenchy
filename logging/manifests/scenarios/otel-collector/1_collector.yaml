@@ -77,7 +77,7 @@ data:
             value: "{{ .Env.BENCH_NAME }}"
             action: upsert
           - key: k8s.pod.name
-            value: "loggen"
+            value: "loggen-0"
             action: upsert
           - key: k8s.container.name
             value: "loggen"
@@ -88,7 +88,7 @@ data:
       batch:
         send_batch_size: 2000
         send_batch_max_size: 2000
-        timeout: 1s
+        timeout: {{ .Env.FLUSH_INTERVAL_SEC }}s
 
     exporters:
       otlp_grpc:
