@@ -4,8 +4,8 @@ use std::sync::Arc;
 use arrow_array::builder::{StringViewBuilder, UInt64Builder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Float64Type, TimestampMillisecondType, TimestampNanosecondType, UInt16Type, UInt32Type,
-    UInt64Type,
+    Float64Type, Int64Type, TimestampMillisecondType, TimestampNanosecondType, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use arrow_array::{
     Array, ArrayRef, Float64Array, ListArray, RecordBatch, StringViewArray, StructArray,
@@ -20,8 +20,10 @@ use vortex::array::VortexSessionExecute;
 use vortex::arrow::ExecuteArrowExt;
 use vortex::dtype::{DType, Nullability};
 use vortex::expr::{Expression, and, eq, get_item, gt_eq, lit, lt_eq, root, select, variant_get};
+use vortex::extension::datetime::{TimeUnit, Timestamp};
 use vortex::file::VortexFile;
 use vortex::functions::variant_get::VariantPath as VxVariantPath;
+use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -72,6 +74,24 @@ pub fn expected_query_counts(ds: &Dataset, query: QueryKind) -> (usize, usize) {
             }
         };
         if matches {
+            s_cnt += 1;
+            p_cnt += s.timestamps.len();
+        }
+    }
+    (s_cnt, p_cnt)
+}
+
+/// Expected `(series, samples)` counts for `__name__ == "http_requests_total"` overlapping
+/// `[q_start, q_end]` (on churned datasets where series lie cleanly inside or outside the slot).
+pub fn expected_time_range_counts(ds: &Dataset, q_start: i64, q_end: i64) -> (usize, usize) {
+    let mut s_cnt = 0usize;
+    let mut p_cnt = 0usize;
+    for s in &ds.series {
+        if s.name == "http_requests_total"
+            && let (Some(&first), Some(&last)) = (s.timestamps.first(), s.timestamps.last())
+            && first <= q_end
+            && last >= q_start
+        {
             s_cnt += 1;
             p_cnt += s.timestamps.len();
         }
@@ -182,6 +202,84 @@ async fn scan_vortex_to_batches(
     out
 }
 
+/// Scans a native Vortex file without an external Arrow schema, letting Vortex export using the
+/// file's own `DType` at the `promql-rs` Arrow boundary.
+async fn scan_vortex_to_batches_native(
+    session: &VortexSession,
+    file: &VortexFile,
+    proj_cols: &[&str],
+    filter: Option<Expression>,
+) -> Vec<RecordBatch> {
+    let proj_expr = select(proj_cols.to_vec(), root())
+        .bind(file.dtype())
+        .expect("bind projection");
+
+    let mut scan = file.scan().expect("scan").with_projection(proj_expr);
+    if let Some(f) = filter {
+        let filter_expr = f
+            .bind(file.dtype())
+            .expect("bind filter")
+            .optimize_recursive()
+            .expect("optimize filter");
+        scan = scan.with_filter(filter_expr);
+    }
+
+    let mut stream = scan.into_array_stream().expect("array stream");
+    let mut ctx = session.create_execution_ctx();
+    let mut out = Vec::new();
+    while let Some(arr) = stream.try_next().await.expect("next batch") {
+        if arr.is_empty() {
+            continue;
+        }
+        let arrow = arr
+            .execute_arrow(None, &mut ctx)
+            .expect("native vortex -> arrow");
+        out.push(RecordBatch::from(arrow.as_struct().clone()));
+    }
+    out
+}
+
+fn ts_ms_lit(ms: i64) -> Expression {
+    let ext = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
+    lit(Scalar::extension_ref(ext, Scalar::from(ms)))
+}
+
+fn ts_ns_lit(ms: i64) -> Expression {
+    let ext = Timestamp::new_with_tz(
+        TimeUnit::Nanoseconds,
+        Some("UTC".into()),
+        Nullability::NonNullable,
+    )
+    .erased();
+    lit(Scalar::extension_ref(ext, Scalar::from(ms * 1_000_000)))
+}
+
+fn with_chunk_time_filter(base: Expression, time_range: Option<(i64, i64)>) -> Expression {
+    match time_range {
+        Some((q_start, q_end)) => and(
+            base,
+            and(
+                lt_eq(get_item("min_ts", root()), ts_ms_lit(q_end)),
+                gt_eq(get_item("max_ts", root()), ts_ms_lit(q_start)),
+            ),
+        ),
+        None => base,
+    }
+}
+
+fn with_sample_time_filter(base: Expression, time_range: Option<(i64, i64)>) -> Expression {
+    match time_range {
+        Some((q_start, q_end)) => and(
+            base,
+            and(
+                gt_eq(get_item("timestamp_ms", root()), ts_ms_lit(q_start)),
+                lt_eq(get_item("timestamp_ms", root()), ts_ms_lit(q_end)),
+            ),
+        ),
+        None => base,
+    }
+}
+
 fn wide_filter(query: QueryKind) -> Expression {
     let name_eq = eq(get_item("__name__", root()), lit("http_requests_total"));
     match query {
@@ -253,6 +351,51 @@ pub async fn scan_to_promql(
     block_start: i64,
     block_end: i64,
 ) -> (Vec<RecordBatch>, usize, usize) {
+    scan_to_promql_impl(
+        session,
+        written,
+        layout,
+        query,
+        None,
+        block_start,
+        block_end,
+    )
+    .await
+}
+
+/// Scans `__name__ == "http_requests_total"` restricted to `[q_start, q_end]` to benchmark
+/// top-level `min_ts`/`max_ts` zone-map pruning against schemas that must decode `samples` to
+/// filter by time range.
+pub async fn scan_time_range_to_promql(
+    session: &VortexSession,
+    written: &WrittenLayout,
+    layout: Layout,
+    q_start: i64,
+    q_end: i64,
+    block_start: i64,
+    block_end: i64,
+) -> (Vec<RecordBatch>, usize, usize) {
+    scan_to_promql_impl(
+        session,
+        written,
+        layout,
+        QueryKind::Broad,
+        Some((q_start, q_end)),
+        block_start,
+        block_end,
+    )
+    .await
+}
+
+async fn scan_to_promql_impl(
+    session: &VortexSession,
+    written: &WrittenLayout,
+    layout: Layout,
+    query: QueryKind,
+    time_range: Option<(i64, i64)>,
+    block_start: i64,
+    block_end: i64,
+) -> (Vec<RecordBatch>, usize, usize) {
     let out_schema = promql_schema();
     let label_fields = promql_label_fields();
 
@@ -276,8 +419,14 @@ pub async fn scan_to_promql(
                 "lbl_route",
             ];
             let sub = projected_subschema(schema, &proj);
-            let raw =
-                scan_vortex_to_batches(session, &file, &proj, Some(wide_filter(query)), &sub).await;
+            let raw = scan_vortex_to_batches(
+                session,
+                &file,
+                &proj,
+                Some(with_sample_time_filter(wide_filter(query), time_range)),
+                &sub,
+            )
+            .await;
             regroup_sample_wide(&raw, &out_schema, &label_fields, block_start, block_end)
         }
         (Layout::SampleHybrid, WrittenLayout::Single { bytes, schema }) => {
@@ -299,7 +448,10 @@ pub async fn scan_to_promql(
                 session,
                 &file,
                 &proj,
-                Some(hybrid_pushdown_filter(query)),
+                Some(with_sample_time_filter(
+                    hybrid_pushdown_filter(query),
+                    time_range,
+                )),
                 &sub,
             )
             .await;
@@ -321,7 +473,10 @@ pub async fn scan_to_promql(
                 session,
                 &file,
                 &proj,
-                Some(variant_pushdown_filter(query)),
+                Some(with_sample_time_filter(
+                    variant_pushdown_filter(query),
+                    time_range,
+                )),
                 &sub,
             )
             .await;
@@ -345,8 +500,14 @@ pub async fn scan_to_promql(
                 "lbl_route",
             ];
             let sub = projected_subschema(schema, &proj);
-            let raw =
-                scan_vortex_to_batches(session, &file, &proj, Some(wide_filter(query)), &sub).await;
+            let raw = scan_vortex_to_batches(
+                session,
+                &file,
+                &proj,
+                Some(with_chunk_time_filter(wide_filter(query), time_range)),
+                &sub,
+            )
+            .await;
             let mut out = Vec::with_capacity(raw.len());
             let mut chunks = 0usize;
             let mut samples = 0usize;
@@ -396,8 +557,14 @@ pub async fn scan_to_promql(
                 "lbl_route",
             ];
             let sub = projected_subschema(schema, &proj);
-            let raw =
-                scan_vortex_to_batches(session, &file, &proj, Some(wide_filter(query)), &sub).await;
+            let raw = scan_vortex_to_batches(
+                session,
+                &file,
+                &proj,
+                Some(with_chunk_time_filter(wide_filter(query), time_range)),
+                &sub,
+            )
+            .await;
             let mut out = Vec::with_capacity(raw.len());
             let mut chunks = 0usize;
             let mut samples = 0usize;
@@ -471,7 +638,10 @@ pub async fn scan_to_promql(
                 session,
                 &file,
                 &proj,
-                Some(hybrid_pushdown_filter(query)),
+                Some(with_chunk_time_filter(
+                    hybrid_pushdown_filter(query),
+                    time_range,
+                )),
                 &sub,
             )
             .await;
@@ -632,7 +802,10 @@ pub async fn scan_to_promql(
                 session,
                 &file,
                 &proj,
-                Some(variant_pushdown_filter(query)),
+                Some(with_chunk_time_filter(
+                    variant_pushdown_filter(query),
+                    time_range,
+                )),
                 &sub,
             )
             .await;
@@ -674,12 +847,15 @@ pub async fn scan_to_promql(
             // Push down `__name__` plus shredded `namespace` for SelectiveHot; evaluate rare
             // `handler == "promql"` during the single-pass residual Variant blob decode below so
             // each row's residual blob is parsed at most once.
-            let filter = match query {
-                QueryKind::SelectiveHot => variant_pushdown_filter(QueryKind::SelectiveHot),
-                QueryKind::Broad | QueryKind::SelectiveRare => {
-                    eq(get_item("__name__", root()), lit("http_requests_total"))
-                }
-            };
+            let filter = with_chunk_time_filter(
+                match query {
+                    QueryKind::SelectiveHot => variant_pushdown_filter(QueryKind::SelectiveHot),
+                    QueryKind::Broad | QueryKind::SelectiveRare => {
+                        eq(get_item("__name__", root()), lit("http_requests_total"))
+                    }
+                },
+                time_range,
+            );
             let raw = scan_vortex_to_batches(session, &file, &proj, Some(filter), &sub).await;
             let require_handler = query == QueryKind::SelectiveRare;
             let mut out = Vec::with_capacity(raw.len());
@@ -859,6 +1035,48 @@ pub async fn scan_to_promql(
             }
             (out, chunks, samples)
         }
+        (Layout::Chunk2hUnshreddedVariant, WrittenLayout::Single { bytes, schema }) => {
+            let file = open_buffer(session, bytes.clone());
+            let proj = ["__name__", "series_id", "labels", "samples"];
+            let sub = projected_subschema(schema, &proj);
+            // No top-level `min_ts`/`max_ts` columns: push down `__name__` + `variant_get` only,
+            // and filter any `time_range` after decoding `samples` below.
+            let raw = scan_vortex_to_batches(
+                session,
+                &file,
+                &proj,
+                Some(variant_pushdown_filter(query)),
+                &sub,
+            )
+            .await;
+            decode_unshredded_variant_batches(
+                &raw,
+                time_range,
+                &out_schema,
+                &label_fields,
+                block_start,
+                block_end,
+            )
+        }
+        (Layout::Chunk2hUnshreddedVariantNative, WrittenLayout::VortexNative { bytes }) => {
+            let file = open_buffer(session, bytes.clone());
+            let proj = ["__name__", "series_id", "labels", "samples"];
+            let raw = scan_vortex_to_batches_native(
+                session,
+                &file,
+                &proj,
+                Some(variant_pushdown_filter(query)),
+            )
+            .await;
+            decode_unshredded_variant_batches(
+                &raw,
+                time_range,
+                &out_schema,
+                &label_fields,
+                block_start,
+                block_end,
+            )
+        }
         (
             Layout::TwoTable,
             WrittenLayout::TwoTable {
@@ -885,9 +1103,14 @@ pub async fn scan_to_promql(
                 "lbl_route",
             ];
             let s_sub = projected_subschema(series_schema, &s_proj);
-            let s_batches =
-                scan_vortex_to_batches(session, &s_file, &s_proj, Some(wide_filter(query)), &s_sub)
-                    .await;
+            let s_batches = scan_vortex_to_batches(
+                session,
+                &s_file,
+                &s_proj,
+                Some(with_chunk_time_filter(wide_filter(query), time_range)),
+                &s_sub,
+            )
+            .await;
 
             let mut matched: HashMap<u32, (u64, [String; 11])> = HashMap::new();
             let mut min_ord = u32::MAX;
@@ -1001,7 +1224,10 @@ pub async fn scan_to_promql(
                 session,
                 &s_file,
                 &s_proj,
-                Some(hybrid_pushdown_filter(query)),
+                Some(with_chunk_time_filter(
+                    hybrid_pushdown_filter(query),
+                    time_range,
+                )),
                 &s_sub,
             )
             .await;
@@ -1147,6 +1373,7 @@ pub async fn scan_to_promql(
                 dp_attrs_bytes,
                 dp_attrs_schema,
                 query,
+                time_range,
                 out_schema,
                 label_fields,
                 block_start,
@@ -1170,6 +1397,7 @@ async fn scan_otap_to_promql(
     dp_attrs_bytes: &vortex::buffer::ByteBuffer,
     dp_attrs_schema: &SchemaRef,
     query: QueryKind,
+    time_range: Option<(i64, i64)>,
     out_schema: SchemaRef,
     label_fields: Fields,
     block_start: i64,
@@ -1244,10 +1472,20 @@ async fn scan_otap_to_promql(
     let dp_file = open_buffer(session, dp_bytes.clone());
     let dp_proj = ["id", "parent_id", "time_unix_nano", "double_value", "flags"];
     let dp_sub = projected_subschema(dp_schema, &dp_proj);
-    let dp_filter = and(
+    let base_dp_filter = and(
         gt_eq(get_item("parent_id", root()), lit(min_mid)),
         lt_eq(get_item("parent_id", root()), lit(max_mid)),
     );
+    let dp_filter = match time_range {
+        Some((q_start, q_end)) => and(
+            base_dp_filter,
+            and(
+                gt_eq(get_item("time_unix_nano", root()), ts_ns_lit(q_start)),
+                lt_eq(get_item("time_unix_nano", root()), ts_ns_lit(q_end)),
+            ),
+        ),
+        None => base_dp_filter,
+    };
     let dp_batches =
         scan_vortex_to_batches(session, &dp_file, &dp_proj, Some(dp_filter), &dp_sub).await;
 
@@ -1678,4 +1916,236 @@ fn finish_regrouped(
     )
     .unwrap();
     (vec![batch], num_chunks, total_samples)
+}
+
+/// Decodes unshredded Variant chunk batches (`__name__`, `series_id`, `labels`, `samples`) into
+/// canonical `promql-rs` `RecordBatch`es in a single pass over each row's binary Variant object.
+/// Supports both `Timestamp(Millisecond)` and raw `Int64` sample timestamps (zero-copy re-wrapped
+/// at the Arrow boundary) and post-filters `time_range` by inspecting decoded `samples` when
+/// top-level `min_ts`/`max_ts` columns are absent.
+fn decode_unshredded_variant_batches(
+    raw: &[RecordBatch],
+    time_range: Option<(i64, i64)>,
+    out_schema: &SchemaRef,
+    label_fields: &Fields,
+    block_start: i64,
+    block_end: i64,
+) -> (Vec<RecordBatch>, usize, usize) {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut chunks = 0usize;
+    let mut samples = 0usize;
+
+    for b in raw {
+        let rows = b.num_rows();
+        let samples_raw = b.column(3);
+        let list_arr = samples_raw.as_list::<i32>();
+        let src_off = list_arr.value_offsets();
+        let inner = list_arr.values().as_struct();
+        let ts_col = inner.column(0);
+        let ts_is_i64 = matches!(ts_col.data_type(), DataType::Int64);
+        let src_ts: &[i64] = if ts_is_i64 {
+            ts_col.as_primitive::<Int64Type>().values()
+        } else {
+            ts_col.as_primitive::<TimestampMillisecondType>().values()
+        };
+        let src_val = inner.column(1).as_primitive::<Float64Type>().values();
+
+        // When `time_range` is active and top-level `min_ts`/`max_ts` do not exist, we must
+        // inspect the decoded `samples` timestamps to prune non-overlapping chunks.
+        let keep_rows: Vec<usize> = match time_range {
+            None => (0..rows).collect(),
+            Some((q_start, q_end)) => (0..rows)
+                .filter(|&r| {
+                    let s = src_off[r] as usize;
+                    let e = src_off[r + 1] as usize;
+                    s < e && src_ts[s] <= q_end && src_ts[e - 1] >= q_start
+                })
+                .collect(),
+        };
+        if keep_rows.is_empty() {
+            continue;
+        }
+
+        let kept = keep_rows.len();
+        chunks += kept;
+
+        let va = VariantArray::try_new(b.column(2).as_ref()).expect("unshredded variant");
+        let metadata = va.metadata_column().as_binary_view();
+        let val_blob = va.value_column().as_binary_view();
+
+        let mut client_b = StringViewBuilder::with_capacity(kept);
+        let mut cluster_b = StringViewBuilder::with_capacity(kept);
+        let mut code_b = StringViewBuilder::with_capacity(kept);
+        let mut handler_b = StringViewBuilder::with_capacity(kept);
+        let mut instance_b = StringViewBuilder::with_capacity(kept);
+        let mut job_b = StringViewBuilder::with_capacity(kept);
+        let mut method_b = StringViewBuilder::with_capacity(kept);
+        let mut namespace_b = StringViewBuilder::with_capacity(kept);
+        let mut pod_b = StringViewBuilder::with_capacity(kept);
+        let mut route_b = StringViewBuilder::with_capacity(kept);
+
+        let mut vals = [
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+
+        for &r in &keep_rows {
+            for v in &mut vals {
+                v.clear();
+            }
+            if !val_blob.is_null(r)
+                && let Ok(v) = Variant::try_new(metadata.value(r), val_blob.value(r))
+                && let Some(obj) = v.as_object()
+            {
+                for (k, val) in obj.iter() {
+                    if let Some(s) = val.as_string() {
+                        match k {
+                            "client" => vals[0].push_str(s),
+                            "cluster" => vals[1].push_str(s),
+                            "code" => vals[2].push_str(s),
+                            "handler" => vals[3].push_str(s),
+                            "instance" => vals[4].push_str(s),
+                            "job" => vals[5].push_str(s),
+                            "method" => vals[6].push_str(s),
+                            "namespace" => vals[7].push_str(s),
+                            "pod" => vals[8].push_str(s),
+                            "route" => vals[9].push_str(s),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            client_b.append_value(&vals[0]);
+            cluster_b.append_value(&vals[1]);
+            code_b.append_value(&vals[2]);
+            handler_b.append_value(&vals[3]);
+            instance_b.append_value(&vals[4]);
+            job_b.append_value(&vals[5]);
+            method_b.append_value(&vals[6]);
+            namespace_b.append_value(&vals[7]);
+            pod_b.append_value(&vals[8]);
+            route_b.append_value(&vals[9]);
+        }
+
+        let samples_col: ArrayRef = if kept == rows {
+            samples += src_off[rows] as usize - src_off[0] as usize;
+            if ts_is_i64 {
+                // Zero-copy reinterpret raw `Int64` timestamps as Arrow `Timestamp(Millisecond)`.
+                let ts_buf = ts_col.as_primitive::<Int64Type>().values().clone();
+                let ts_arr = Arc::new(TimestampMillisecondArray::new(ts_buf, None)) as ArrayRef;
+                let st = StructArray::try_new(
+                    sample_struct_fields(),
+                    vec![ts_arr, inner.column(1).clone()],
+                    None,
+                )
+                .unwrap();
+                Arc::new(
+                    ListArray::try_new(
+                        Arc::new(Field::new(
+                            "item",
+                            DataType::Struct(sample_struct_fields()),
+                            false,
+                        )),
+                        list_arr.offsets().clone(),
+                        Arc::new(st),
+                        None,
+                    )
+                    .unwrap(),
+                )
+            } else {
+                samples_raw.clone()
+            }
+        } else {
+            let mut new_off = Vec::with_capacity(kept + 1);
+            new_off.push(0i32);
+            let mut flat_ts = Vec::new();
+            let mut flat_val = Vec::new();
+            for &r in &keep_rows {
+                let s = src_off[r] as usize;
+                let e = src_off[r + 1] as usize;
+                flat_ts.extend_from_slice(&src_ts[s..e]);
+                flat_val.extend_from_slice(&src_val[s..e]);
+                new_off.push(flat_ts.len() as i32);
+            }
+            samples += flat_ts.len();
+            let st = StructArray::try_new(
+                sample_struct_fields(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(flat_ts)) as ArrayRef,
+                    Arc::new(Float64Array::from(flat_val)) as ArrayRef,
+                ],
+                None,
+            )
+            .unwrap();
+            Arc::new(
+                ListArray::try_new(
+                    Arc::new(Field::new(
+                        "item",
+                        DataType::Struct(sample_struct_fields()),
+                        false,
+                    )),
+                    OffsetBuffer::new(ScalarBuffer::from(new_off)),
+                    Arc::new(st),
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+
+        let name_col: ArrayRef = if kept == rows {
+            coalesce_non_null_utf8view(b.column(0).as_string_view())
+        } else {
+            let src = b.column(0).as_string_view();
+            let mut nb = StringViewBuilder::with_capacity(kept);
+            for &r in &keep_rows {
+                nb.append_value(if src.is_null(r) { "" } else { src.value(r) });
+            }
+            Arc::new(nb.finish())
+        };
+
+        let sid_col: ArrayRef = if kept == rows {
+            b.column(1).clone()
+        } else {
+            let src = b.column(1).as_primitive::<UInt64Type>();
+            let mut sb = UInt64Builder::with_capacity(kept);
+            for &r in &keep_rows {
+                sb.append_value(src.value(r));
+            }
+            Arc::new(sb.finish())
+        };
+
+        let lcols: Vec<ArrayRef> = vec![
+            name_col,
+            Arc::new(client_b.finish()),
+            Arc::new(cluster_b.finish()),
+            Arc::new(code_b.finish()),
+            Arc::new(handler_b.finish()),
+            Arc::new(instance_b.finish()),
+            Arc::new(job_b.finish()),
+            Arc::new(method_b.finish()),
+            Arc::new(namespace_b.finish()),
+            Arc::new(pod_b.finish()),
+            Arc::new(route_b.finish()),
+        ];
+        let labels_struct =
+            Arc::new(StructArray::try_new(label_fields.clone(), lcols, None).unwrap()) as ArrayRef;
+        let (bs, be) = build_block_cols(kept, block_start, block_end);
+        out.push(
+            RecordBatch::try_new(
+                Arc::clone(out_schema),
+                vec![labels_struct, samples_col, bs, be, sid_col],
+            )
+            .unwrap(),
+        );
+    }
+
+    (out, chunks, samples)
 }

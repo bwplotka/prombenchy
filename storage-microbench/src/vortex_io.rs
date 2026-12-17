@@ -50,6 +50,9 @@ pub enum WrittenLayout {
         bytes: ByteBuffer,
         schema: SchemaRef,
     },
+    VortexNative {
+        bytes: ByteBuffer,
+    },
     TwoTable {
         series_bytes: ByteBuffer,
         series_schema: SchemaRef,
@@ -71,7 +74,9 @@ pub enum WrittenLayout {
 impl WrittenLayout {
     pub fn total_bytes(&self) -> usize {
         match self {
-            WrittenLayout::Single { bytes, .. } => bytes.len(),
+            WrittenLayout::Single { bytes, .. } | WrittenLayout::VortexNative { bytes } => {
+                bytes.len()
+            }
             WrittenLayout::TwoTable {
                 series_bytes,
                 samples_bytes,
@@ -93,15 +98,11 @@ impl WrittenLayout {
     }
 }
 
-pub async fn write_vortex_batch(
+pub async fn write_vortex_array(
     session: &VortexSession,
-    batch: &RecordBatch,
+    arr: &VxArrayRef,
     preset: Preset,
 ) -> (ByteBuffer, WriteSummary) {
-    let arr: VxArrayRef = session
-        .arrow()
-        .from_arrow_record_batch(batch.clone(), batch.schema().as_ref())
-        .expect("arrow -> vortex");
     let mut opts = session.write_options();
     if preset == Preset::Compact {
         let strat = WriteStrategyBuilder::from_session(session)
@@ -113,10 +114,22 @@ pub async fn write_vortex_batch(
     }
     let mut buf = ByteBufferMut::empty();
     let summary = opts
-        .write(&mut buf, arr.to_array_stream())
+        .write(&mut buf, arr.clone().to_array_stream())
         .await
         .expect("vortex write");
     (buf.freeze(), summary)
+}
+
+pub async fn write_vortex_batch(
+    session: &VortexSession,
+    batch: &RecordBatch,
+    preset: Preset,
+) -> (ByteBuffer, WriteSummary) {
+    let arr: VxArrayRef = session
+        .arrow()
+        .from_arrow_record_batch(batch.clone(), batch.schema().as_ref())
+        .expect("arrow -> vortex");
+    write_vortex_array(session, &arr, preset).await
 }
 
 pub async fn write_layout(
@@ -141,6 +154,22 @@ pub async fn write_layout(
                 },
                 col_sizes,
             )
+        }
+        LayoutInput::VortexNative(arr) => {
+            let (bytes, summary) = write_vortex_array(session, arr, preset).await;
+            let field_names: Vec<String> = arr
+                .dtype()
+                .as_struct_fields_opt()
+                .map(|sf| sf.names().iter().map(|n| n.to_string()).collect())
+                .unwrap_or_default();
+            let col_sizes = summary
+                .compressed_column_sizes()
+                .unwrap_or_default()
+                .into_iter()
+                .zip(field_names)
+                .map(|(sz, name)| (name, sz))
+                .collect();
+            (WrittenLayout::VortexNative { bytes }, col_sizes)
         }
         LayoutInput::TwoTable { series, samples } => {
             let (series_bytes, s_sum) = write_vortex_batch(session, series, preset).await;
