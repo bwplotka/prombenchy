@@ -42,3 +42,22 @@ make start CLUSTER_NAME=bwplotka-logbench BENCH_NAME=otap-rust-gke-prod SCENARIO
 make stop CLUSTER_NAME=bwplotka-logbench BENCH_NAME=fluentbit SCENARIO=./manifests/scenarios/fluentbit
 make cluster-destroy CLUSTER_NAME=bwplotka-logbench
 ```
+
+## Verification
+
+`tools/verify` checks end-to-end delivery accounting (`seq` gaps and duplicates), payload correctness (severity, `k8s_container` resource labels, `k8s-pod/*` labels, `jsonPayload` vs `textPayload`, `sourceLocation`, orphaned multiline stack frames, unstripped CRI prefixes, and >16 KiB payloads), and field-by-field parity between two scenarios.
+
+```bash
+cd logging
+
+# Verify a live scenario in Cloud Logging (uses PROJECT_ID / GOOGLE_CLOUD_PROJECT and gcloud auth by default).
+make verify CLUSTER_NAME=bwplotka-logbench BENCH_NAME=otap-rust-gke-prod \
+  VERIFY_ARGS="--start 2026-04-10T00:00:00Z --end 2026-04-10T00:05:00Z --fail-on-loss --fail-on-orphans --fail-on-raw-cri"
+
+# Compare baseline vs candidate namespaces across shared seq IDs.
+make verify CLUSTER_NAME=bwplotka-logbench BENCH_NAME=fluentbit-gke-prod \
+  VERIFY_ARGS="--compare-namespace otap-rust-gke-prod --start 2026-04-10T00:00:00Z --format json"
+
+# Verify exported Cloud Logging JSON files (NDJSON, JSON array, or {"entries":[...]}).
+make verify VERIFY_ARGS="--input-file /tmp/fluentbit.ndjson --compare-file /tmp/otap.ndjson --fail-on-parity-diff"
+```
