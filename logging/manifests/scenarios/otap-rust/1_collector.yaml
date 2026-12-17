@@ -99,7 +99,7 @@ data:
                       value: "{{ .Env.BENCH_NAME }}"
                     - action: upsert
                       key: k8s.pod.name
-                      value: "loggen"
+                      value: "loggen-0"
                     - action: upsert
                       key: k8s.container.name
                       value: "loggen"

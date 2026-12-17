@@ -14,6 +14,7 @@ function kubectlExpandDelete() {
 ZONE="${ZONE:-us-central1-a}"
 export PROJECT_ID="${PROJECT_ID:-$(gcloud config get project)}"
 export LOGGEN_RATE_MBPS="${LOGGEN_RATE_MBPS:-5}"
+export FLUSH_INTERVAL_SEC="${FLUSH_INTERVAL_SEC:-1}"
 
 BENCH_NAME=$1
 if [ -z "${BENCH_NAME}" ]; then

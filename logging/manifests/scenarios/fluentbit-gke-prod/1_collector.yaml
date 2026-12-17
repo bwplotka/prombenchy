@@ -12,7 +12,7 @@ metadata:
   name: {{ .Env.BENCH_NAME }}-k8s-filter
 rules:
 - apiGroups: [""]
-  resources: ["namespaces", "pods"]
+  resources: ["namespaces", "pods", "nodes/pods"]
   verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -36,7 +36,7 @@ metadata:
 data:
   fluent-bit.yaml: |
     service:
-      Flush:           5
+      Flush:           {{ .Env.FLUSH_INTERVAL_SEC }}
       Grace:           30
       Log_Level:       info
       Daemon:          off
@@ -51,29 +51,32 @@ data:
       inputs:
         - name:              tail
           Alias:             bench_containers
-          Tag:               kube_{{ .Env.BENCH_NAME }}_loggen_loggen
+          Tag:               kube_{{ .Env.BENCH_NAME }}_loggen-0_loggen
           Path:              /var/log/bench/workload.log
           DB:                /var/lib/fluentbit/flb_bench.db
           Parser:            containerd
           Threaded:          On
           Buffer_Chunk_Size: 1MB
-          Buffer_Max_Size:   1MB
+          Buffer_Max_Size:   20MB
           Mem_Buf_Limit:     100MB
           Skip_Long_Lines:   On
           Refresh_Interval:  1
           Read_from_Head:    True
           File_Cache_Advise: false
+          # Match GKE 1.37 customer-log path: run multiline as a tail input
+          # processor with all 6 GKE multiline parsers instead of the classic
+          # system-log multiline filter.
+          processors:
+            logs:
+              - name:                    multiline
+                buffer:                  True
+                emitter_mem_buf_limit:   100MB
+                flush_ms:                500
+                multiline.key_content:   message
+                emitter_name:            customer_logs_multiline_processor
+                multiline.parser:        go,java,python,php,custom_ruby,dart
 
       filters:
-        - name:                    multiline
-          Match:                   kube_*
-          buffer:                  True
-          emitter_mem_buf_limit:   100MB
-          flush_ms:                500
-          multiline.key_content:   message
-          emitter_name:            bench_container_logs_multiline
-          multiline.parser:        go
-
         - name:         modify
           Match:        '*'
           Hard_rename:  log message
@@ -92,7 +95,7 @@ data:
 
         - name:                kubernetes
           Match:               kube_*
-          Kube_URL:            https://kubernetes.default.svc:443
+          Kube_URL:            https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}
           Kube_CA_File:        /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
           Kube_Token_File:     /var/run/secrets/kubernetes.io/serviceaccount/token
           Kube_Tag_Prefix:     kube_
@@ -100,6 +103,9 @@ data:
           DNS_Retries:         3
           DNS_Wait_Time:       10
           Buffer_Size:         12MB
+          Use_Kubelet:         On
+          Kubelet_Host:        ${HOST_IP}
+          Kubelet_Port:        10250
           Labels:              On
           Annotations:         Off
           Owner_References:    On
@@ -157,6 +163,65 @@ data:
         Name              k8s-filter-tag-parser
         Format            regex
         Regex             ^(?<namespace_name>[^_.]+)_(?<pod_name>[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*)_(?<container_name>[^.]+)$
+
+    [MULTILINE_PARSER]
+        Name          php
+        Type          regex
+        Key_Content   message
+        Flush_Timeout 1000
+        Rule          "start_state"      "/(?:PHP\ (?:Notice|Parse\ error|Fatal\ error|Warning):)|(?:exception\ '[^']+'\ with\ message\ ')/x" "php_stack_begin"
+        Rule          "php_stack_begin"  "/^Stack trace:/"  "php_stack_frames"
+        Rule          "php_stack_frames" "/^#\d/"           "php_stack_frames"
+        Rule          "php_stack_frames" "/^\s+thrown in /" "start_state"
+
+    [MULTILINE_PARSER]
+        Name          custom_ruby
+        Type          regex
+        Key_Content   message
+        Flush_Timeout 1000
+        Rule          "start_state"             "/Error \(.*\):$/"          "ruby_before_rails_trace"
+        Rule          "ruby_before_rails_trace" "/^  $/"                    "ruby"
+        Rule          "ruby_before_rails_trace" "/^[\t ]+.*?\.rb:\d+:in `/" "ruby"
+        Rule          "ruby"                    "/^[\t ]+.*?\.rb:\d+:in `/" "ruby"
+
+    [MULTILINE_PARSER]
+        Name          dart
+        Type          regex
+        Key_Content   message
+        Flush_Timeout 1000
+        Rule          "start_state"           "/^Unhandled exception:$/"                "dart_exc"
+        Rule          "dart_exc"              "/^Instance of/"                          "dart_stack"
+        Rule          "dart_exc"              "/^Exception/"                            "dart_stack"
+        Rule          "dart_exc"              "/^Bad state/"                            "dart_stack"
+        Rule          "dart_exc"              "/^IntegerDivisionByZeroException/"       "dart_stack"
+        Rule          "dart_exc"              "/^Invalid argument/"                     "dart_stack"
+        Rule          "dart_exc"              "/^RangeError/"                           "dart_stack"
+        Rule          "dart_exc"              "/^Assertion failed/"                     "dart_stack"
+        Rule          "dart_exc"              "/^Cannot instantiate/"                   "dart_stack"
+        Rule          "dart_exc"              "/^Reading static variable/"              "dart_stack"
+        Rule          "dart_exc"              "/^UnimplementedError/"                   "dart_stack"
+        Rule          "dart_exc"              "/^Unsupported operation/"                "dart_stack"
+        Rule          "dart_exc"              "/^Concurrent modification/"              "dart_stack"
+        Rule          "dart_exc"              "/^Out of Memory/"                        "dart_stack"
+        Rule          "dart_exc"              "/^Stack Overflow/"                       "dart_stack"
+        Rule          "dart_exc"              "/^'.+?':.+?$/"                           "dart_type_err_line1"
+        Rule          "dart_type_err_line1"   "/^#\d+\s+.+?\(.+?\)$/"                   "dart_stack"
+        Rule          "dart_type_err_line1"   "/^.+?$/"                                 "dart_type_err_line2"
+        Rule          "dart_type_err_line2"   "/^.*?\^.*?$/"                            "dart_type_err_line3"
+        Rule          "dart_type_err_line3"   "/^$/"                                    "dart_type_err_line4"
+        Rule          "dart_type_err_line4"   "/^$/"                                    "dart_stack"
+        Rule          "dart_exc"              "/^FormatException/"                      "dart_format_err_line1"
+        Rule          "dart_format_err_line1" "/^#\d+\s+.+?\(.+?\)$/"                   "dart_stack"
+        Rule          "dart_format_err_line1" "/^./"                                    "dart_format_err_line2"
+        Rule          "dart_format_err_line2" "/^.*?\^/"                                "dart_format_err_line3"
+        Rule          "dart_format_err_line3" "/^$/"                                    "dart_stack"
+        Rule          "dart_exc"              "/^NoSuchMethodError:/"                   "dart_method_err_line1"
+        Rule          "dart_method_err_line1" "/^Receiver:/"                            "dart_method_err_line2"
+        Rule          "dart_method_err_line2" "/^Tried calling:/"                       "dart_method_err_line3"
+        Rule          "dart_method_err_line3" "/^Found:/"                               "dart_stack"
+        Rule          "dart_method_err_line3" "/^#\d+\s+.+?\(.+?\)$/"                   "dart_stack"
+        Rule          "dart_stack"            "/^#\d+\s+.+?\(.+?\)$/"                   "dart_stack"
+        Rule          "dart_stack"            "/^<asynchronous suspension>$/"           "dart_stack"
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -215,6 +280,11 @@ spec:
           value: "true"
         - name: METADATA_SERVER
           value: "http://metadata.google.internal"
+        - name: HOST_IP
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: status.hostIP
         resources:
           requests:
             cpu: "500m"
