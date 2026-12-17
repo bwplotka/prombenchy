@@ -31,6 +31,10 @@ The general flow looks as follows:
 
 See [tools/mtypes](./tools/mtypes) to learn about a small CLI for gathering statistics about metric types from a given scrape page. It also can "generate" [avalanche](https://github.com/prometheus-community/avalanche) flags.
 
+## Local Microbenchmark Scenarios
+
+* [storage-microbench](./storage-microbench): Rust (`benchfmt.rs` + `benchstat`) microbenchmark suite comparing columnar Vortex schemas and layouts (wide/hybrid/shredded Variant, sample-per-row vs typed chunk-per-row vs two-table vs OTAP, 1-sample to 2h partitions) for `prometheus.rs`.
+
 ## TODOs
 
 * [ ] All scenarios are GMP aware, so they send data to GCM. In the future, we plan to also benchmark remote-write or OTLP, but proper test reivers would need to be added. Help welcome!

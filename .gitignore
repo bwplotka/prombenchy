@@ -6,3 +6,5 @@
 /infra/infra
 *-flags.txt
 .idea
+storage-microbench/results/
+storage-microbench/target/
