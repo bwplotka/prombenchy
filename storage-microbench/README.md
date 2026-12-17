@@ -6,16 +6,19 @@ Unlike the GKE agent scenarios in the root directory and `logging/`, this scenar
 
 ## Dimensions tested
 
-- **10 layouts** (covering sample-per-row vs typed chunk-per-row vs two-table vs normalized OTAP, and wide vs hybrid Map vs shredded Parquet Variant labels):
+- **13 layouts** (covering sample-per-row vs typed chunk-per-row vs two-table vs normalized OTAP, and wide vs hybrid Map vs dynamic/hot-only shredded Parquet Variant labels):
   - `sample_wide`: 1 row per sample; `__name__`, `series_id`, `timestamp_ms`, `value`, nullable `histogram`, and nullable `lbl_<k>` for every label.
   - `sample_hybrid`: 1 row per sample; 5 promoted hot `lbl_<k>` columns + `lbl__extra: Map<Utf8, Utf8>`.
-  - `sample_shredded_variant`: 1 row per sample; `labels: ParquetVariant` shredded at >=5% row frequency.
+  - `sample_shredded_variant`: 1 row per sample; `labels: ParquetVariant` shredded dynamically at >=5% row frequency.
   - `chunk120_wide`: 1 row per series chunk (up to 120 samples, TSDB-like); `min_ts`, `max_ts`, `samples: List<Struct<timestamp, value>>`, wide `lbl_<k>`.
   - `chunk120_split_wide`: 1 row per series chunk (up to 120 samples); separate `timestamps: List<Timestamp(ms)>` and `values: List<Float64>` zipped zero-copy into `promql-rs` `List<Struct>`, wide `lbl_<k>`.
   - `chunk120_hybrid`: 1 row per series chunk (up to 120 samples); `samples: List<Struct<timestamp, value>>`, 5 hot `lbl_<k>` + `lbl__extra: Map<Utf8, Utf8>`.
   - `chunk2h_wide`: 1 row per full-partition series chunk (1 sample on `l0_1s`, 480 samples on `l1_2h`); `samples: List<Struct<timestamp, value>>`, wide `lbl_<k>`.
-  - `chunk2h_shredded_variant`: 1 row per full-partition series chunk; `__name__`, `series_id`, `min_ts`, `max_ts`, `labels: ParquetVariant` shredded at >=5% row frequency, `samples: List<Struct<timestamp, value>>`.
+  - `chunk2h_hybrid`: 1 row per full-partition series chunk; `samples: List<Struct<timestamp, value>>`, 5 hot `lbl_<k>` + `lbl__extra: Map<Utf8, Utf8>`.
+  - `chunk2h_shredded_variant`: 1 row per full-partition series chunk; `__name__`, `series_id`, `min_ts`, `max_ts`, `labels: ParquetVariant` shredded dynamically at >=5% row frequency, `samples: List<Struct<timestamp, value>>`.
+  - `chunk2h_hot_variant`: 1 row per full-partition series chunk; `labels: ParquetVariant` shredded on configured fixed hot labels only (`cluster`, `namespace`, `job`, `instance`, `pod`) with all other labels in the unshredded binary Variant `value` blob, single-pass residual decode, and zero-reshred L0 concat.
   - `two_table`: `series.vortex` (1 row per series, wide labels) + `samples.vortex` (fixed 4-column `series_ordinal, timestamp_ms, value, histogram`).
+  - `two_table_hybrid`: `series.vortex` (1 row per series, 5 hot `lbl_<k>` + `lbl__extra: Map<Utf8, Utf8>`) + `samples.vortex` (fixed 4-column).
   - `otap`: 4-table normalized OpenTelemetry Arrow Protocol metrics schema (`univariate_metrics`, `resource_attrs`, `number_data_points`, `number_dp_attrs`), matching `open-telemetry/otel-arrow` and `prometheus/scrape.rs`.
 - **Partition windows**:
   - `l0_1s` (1 sample/series, fresh flush)

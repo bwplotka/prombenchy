@@ -181,8 +181,12 @@ pub async fn unify_merge_l0_shards(
             let (out, _) = write_vortex_batch(session, &unified, preset).await;
             out.len()
         }
-        Layout::SampleHybrid | Layout::Chunk120Hybrid => {
-            // Fixed schema across all L0 shards: direct concat without column alignment.
+        Layout::SampleHybrid
+        | Layout::Chunk120Hybrid
+        | Layout::Chunk2hHybrid
+        | Layout::Chunk2hHotVariant => {
+            // Fixed schema across all L0 shards (including fixed hot-label Variant shredding):
+            // direct concat with zero column alignment and zero unshred/re-shred.
             let mut all = Vec::new();
             for s in shards {
                 let WrittenLayout::Single { bytes, schema } = s else {
@@ -232,6 +236,36 @@ pub async fn unify_merge_l0_shards(
             let merged_samples =
                 arrow_select::concat::concat_batches(&p_schema, &all_samples).expect("concat");
             let (sb, _) = write_vortex_batch(session, &unified_series, preset).await;
+            let (pb, _) = write_vortex_batch(session, &merged_samples, preset).await;
+            sb.len() + pb.len()
+        }
+        Layout::TwoTableHybrid => {
+            // Both `series` (hot + Map) and `samples` (4 fixed cols) have identical schemas across
+            // every L0 shard, so both concatenate directly with zero schema alignment.
+            let mut all_series = Vec::new();
+            let mut all_samples = Vec::new();
+            for s in shards {
+                let WrittenLayout::TwoTable {
+                    series_bytes,
+                    series_schema,
+                    samples_bytes,
+                    samples_schema,
+                } = s
+                else {
+                    unreachable!()
+                };
+                all_series
+                    .extend(read_full_batch(session, series_bytes.clone(), series_schema).await);
+                all_samples
+                    .extend(read_full_batch(session, samples_bytes.clone(), samples_schema).await);
+            }
+            let s_schema = all_series[0].schema();
+            let p_schema = all_samples[0].schema();
+            let merged_series =
+                arrow_select::concat::concat_batches(&s_schema, &all_series).expect("concat");
+            let merged_samples =
+                arrow_select::concat::concat_batches(&p_schema, &all_samples).expect("concat");
+            let (sb, _) = write_vortex_batch(session, &merged_series, preset).await;
             let (pb, _) = write_vortex_batch(session, &merged_samples, preset).await;
             sb.len() + pb.len()
         }

@@ -79,17 +79,24 @@ pub enum Layout {
     Chunk120Hybrid,
     /// 1 row = 1 full-partition series chunk (1 sample on L0_1s, 480 on L1_2h); wide `lbl_<k>`.
     Chunk2hWide,
-    /// 1 row = 1 full-partition series chunk; `labels: ParquetVariant` shredded at >=5% row frequency.
+    /// 1 row = 1 full-partition series chunk; 5 promoted hot `lbl_<k>` + `lbl__extra: Map<Utf8, Utf8>`.
+    Chunk2hHybrid,
+    /// 1 row = 1 full-partition series chunk; `labels: ParquetVariant` shredded dynamically at >=5% row frequency.
     Chunk2hShreddedVariant,
-    /// Two files: `series` (1 row/series, wide labels) + `samples` (fixed 3-col sample table).
+    /// 1 row = 1 full-partition series chunk; `labels: ParquetVariant` shredded on configured fixed hot labels only,
+    /// with all other labels in the unshredded binary Variant `value` blob.
+    Chunk2hHotVariant,
+    /// Two files: `series` (1 row/series, wide labels) + `samples` (fixed 4-col sample table).
     TwoTable,
+    /// Two files: `series` (1 row/series, 5 hot `lbl_<k>` + `lbl__extra: Map<Utf8, Utf8>`) + `samples` (fixed 4-col).
+    TwoTableHybrid,
     /// Multi-table normalized OTAP (OpenTelemetry Arrow Protocol) metrics schema:
     /// `univariate_metrics`, `resource_attrs`, `number_data_points`, and `number_dp_attrs`.
     Otap,
 }
 
 impl Layout {
-    pub const ALL: [Layout; 10] = [
+    pub const ALL: [Layout; 13] = [
         Layout::SampleWide,
         Layout::SampleHybrid,
         Layout::SampleShreddedVariant,
@@ -97,8 +104,11 @@ impl Layout {
         Layout::Chunk120SplitWide,
         Layout::Chunk120Hybrid,
         Layout::Chunk2hWide,
+        Layout::Chunk2hHybrid,
         Layout::Chunk2hShreddedVariant,
+        Layout::Chunk2hHotVariant,
         Layout::TwoTable,
+        Layout::TwoTableHybrid,
         Layout::Otap,
     ];
 
@@ -111,8 +121,11 @@ impl Layout {
             Layout::Chunk120SplitWide => "chunk120_split_wide",
             Layout::Chunk120Hybrid => "chunk120_hybrid",
             Layout::Chunk2hWide => "chunk2h_wide",
+            Layout::Chunk2hHybrid => "chunk2h_hybrid",
             Layout::Chunk2hShreddedVariant => "chunk2h_shredded_variant",
+            Layout::Chunk2hHotVariant => "chunk2h_hot_variant",
             Layout::TwoTable => "two_table",
+            Layout::TwoTableHybrid => "two_table_hybrid",
             Layout::Otap => "otap",
         }
     }
@@ -151,11 +164,22 @@ pub fn build_layout_input(ds: &Dataset, layout: Layout) -> LayoutInput {
             LayoutInput::Single(build_chunk_hybrid(ds, Some(TSDB_CHUNK_SAMPLES)))
         }
         Layout::Chunk2hWide => LayoutInput::Single(build_chunk_wide(ds, None)),
+        Layout::Chunk2hHybrid => LayoutInput::Single(build_chunk_hybrid(ds, None)),
         Layout::Chunk2hShreddedVariant => {
-            LayoutInput::Single(build_chunk_shredded_variant(ds, None))
+            let promoted = ds.promoted_labels_by_frequency(SHRED_PROMOTION_THRESHOLD);
+            LayoutInput::Single(build_chunk_shredded_variant(ds, None, &promoted))
+        }
+        Layout::Chunk2hHotVariant => {
+            let mut promoted: Vec<String> = HOT_LABELS.iter().map(|s| (*s).to_string()).collect();
+            promoted.sort();
+            LayoutInput::Single(build_chunk_shredded_variant(ds, None, &promoted))
         }
         Layout::TwoTable => {
             let (series, samples) = build_two_table(ds);
+            LayoutInput::TwoTable { series, samples }
+        }
+        Layout::TwoTableHybrid => {
+            let (series, samples) = build_two_table_hybrid(ds);
             LayoutInput::TwoTable { series, samples }
         }
         Layout::Otap => {
@@ -200,13 +224,14 @@ fn append_map_row(
     }
 }
 
-/// Builds a shredded `VariantArray` for label objects using the `SHRED_PROMOTION_THRESHOLD` (5%)
-/// row-frequency policy: keys appearing in >=5% of rows become typed `Utf8` columns inside
-/// `typed_value`, while rarer keys remain in the compact binary `value` blob.
+/// Builds a shredded `VariantArray` for label objects promoting `promoted_keys` into typed
+/// `Utf8View` columns inside `typed_value`, while keeping all remaining keys in the compact
+/// binary Variant `value` blob.
 fn build_shredded_labels_variant(
     ds: &Dataset,
     row_repeats: impl Fn(usize) -> usize,
     total_rows: usize,
+    promoted_keys: &[String],
 ) -> (Field, ArrayRef) {
     let mut vb = VariantArrayBuilder::new(total_rows);
     for (s_idx, s) in ds.series.iter().enumerate() {
@@ -224,8 +249,7 @@ fn build_shredded_labels_variant(
     }
     let unshredded: VariantArray = vb.build();
 
-    let promoted = ds.promoted_labels_by_frequency(SHRED_PROMOTION_THRESHOLD);
-    let shred_fields: Fields = promoted
+    let shred_fields: Fields = promoted_keys
         .iter()
         .map(|k| Field::new(k, DataType::Utf8View, true))
         .collect();
@@ -372,8 +396,9 @@ fn build_sample_hybrid(ds: &Dataset) -> RecordBatch {
 
 fn build_sample_shredded_variant(ds: &Dataset) -> RecordBatch {
     let n = ds.total_samples;
+    let promoted = ds.promoted_labels_by_frequency(SHRED_PROMOTION_THRESHOLD);
     let (labels_field, labels_arr) =
-        build_shredded_labels_variant(ds, |i| ds.series[i].timestamps.len(), n);
+        build_shredded_labels_variant(ds, |i| ds.series[i].timestamps.len(), n, &promoted);
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("__name__", DataType::Utf8View, false),
@@ -711,7 +736,11 @@ fn build_chunk_hybrid(ds: &Dataset, max_chunk: Option<usize>) -> RecordBatch {
     RecordBatch::try_new(schema, cols).unwrap()
 }
 
-fn build_chunk_shredded_variant(ds: &Dataset, max_chunk: Option<usize>) -> RecordBatch {
+fn build_chunk_shredded_variant(
+    ds: &Dataset,
+    max_chunk: Option<usize>,
+    promoted_keys: &[String],
+) -> RecordBatch {
     let total_chunks: usize = ds
         .series
         .iter()
@@ -721,6 +750,7 @@ fn build_chunk_shredded_variant(ds: &Dataset, max_chunk: Option<usize>) -> Recor
         ds,
         |i| chunks_per_series(ds.series[i].timestamps.len(), max_chunk),
         total_chunks,
+        promoted_keys,
     );
 
     let schema = Arc::new(Schema::new(vec![
@@ -1083,4 +1113,88 @@ fn build_otap(ds: &Dataset) -> (RecordBatch, RecordBatch, RecordBatch, RecordBat
         number_data_points,
         number_dp_attrs,
     )
+}
+
+/// Builds the two-table hybrid layout:
+/// - `series`: 1 row/series with fixed schema (`__name__`, `series_id`, `series_ordinal`, `min_ts`,
+///   `max_ts`, 5 hot `lbl_<k>`, and `lbl__extra: Map<Utf8, Utf8>`).
+/// - `samples`: fixed 4-column sample table (`series_ordinal`, `timestamp_ms`, `value`, `histogram`).
+fn build_two_table_hybrid(ds: &Dataset) -> (RecordBatch, RecordBatch) {
+    let ns = ds.series.len();
+    let mut s_fields = vec![
+        Field::new("__name__", DataType::Utf8View, false),
+        Field::new("series_id", DataType::UInt64, false),
+        Field::new("series_ordinal", DataType::UInt32, false),
+        Field::new("min_ts", ts_ms_type(), false),
+        Field::new("max_ts", ts_ms_type(), false),
+    ];
+    for l in HOT_LABELS {
+        s_fields.push(Field::new(label_col_name(l), DataType::Utf8View, true));
+    }
+    s_fields.push(extra_map_field());
+    let s_schema = Arc::new(Schema::new(s_fields));
+
+    let mut name_b = StringViewBuilder::with_capacity(ns);
+    let mut sid_b = UInt64Builder::with_capacity(ns);
+    let mut ord_b = UInt32Builder::with_capacity(ns);
+    let mut min_ts_b = TimestampMillisecondBuilder::with_capacity(ns);
+    let mut max_ts_b = TimestampMillisecondBuilder::with_capacity(ns);
+    let mut hot_b: Vec<StringViewBuilder> = (0..HOT_LABELS.len())
+        .map(|_| StringViewBuilder::with_capacity(ns))
+        .collect();
+    let mut map_b = new_map_builder(ns);
+
+    let p_schema = Arc::new(Schema::new(vec![
+        Field::new("series_ordinal", DataType::UInt32, false),
+        Field::new("timestamp_ms", ts_ms_type(), false),
+        Field::new("value", DataType::Float64, false),
+        histogram_placeholder_field(),
+    ]));
+    let mut p_ord_b = UInt32Builder::with_capacity(ds.total_samples);
+    let mut p_ts_b = TimestampMillisecondBuilder::with_capacity(ds.total_samples);
+    let mut p_val_b = Float64Builder::with_capacity(ds.total_samples);
+    let mut p_hist_b = NullBuilder::new();
+    p_hist_b.append_nulls(ds.total_samples);
+
+    for (ord, s) in ds.series.iter().enumerate() {
+        let ord_u32 = ord as u32;
+        name_b.append_value(&s.name);
+        sid_b.append_value(s.series_id);
+        ord_b.append_value(ord_u32);
+        min_ts_b.append_value(s.timestamps[0]);
+        max_ts_b.append_value(*s.timestamps.last().unwrap());
+        for (b, val) in hot_b.iter_mut().zip(s.hot.iter()) {
+            b.append_value(val);
+        }
+        append_map_row(&mut map_b, &ds.extra_label_names, &s.extra);
+        for i in 0..s.timestamps.len() {
+            p_ord_b.append_value(ord_u32);
+            p_ts_b.append_value(s.timestamps[i]);
+            p_val_b.append_value(s.values[i]);
+        }
+    }
+
+    let mut s_cols: Vec<ArrayRef> = Vec::with_capacity(6 + HOT_LABELS.len());
+    s_cols.push(Arc::new(name_b.finish()));
+    s_cols.push(Arc::new(sid_b.finish()));
+    s_cols.push(Arc::new(ord_b.finish()));
+    s_cols.push(Arc::new(min_ts_b.finish()));
+    s_cols.push(Arc::new(max_ts_b.finish()));
+    for mut b in hot_b {
+        s_cols.push(Arc::new(b.finish()));
+    }
+    s_cols.push(Arc::new(map_b.finish()));
+
+    let series_batch = RecordBatch::try_new(s_schema, s_cols).unwrap();
+    let samples_batch = RecordBatch::try_new(
+        p_schema,
+        vec![
+            Arc::new(p_ord_b.finish()),
+            Arc::new(p_ts_b.finish()),
+            Arc::new(p_val_b.finish()),
+            Arc::new(p_hist_b.finish()),
+        ],
+    )
+    .unwrap();
+    (series_batch, samples_batch)
 }

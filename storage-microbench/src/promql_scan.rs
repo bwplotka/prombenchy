@@ -14,8 +14,8 @@ use arrow_array::{
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 use futures::TryStreamExt;
-use parquet_variant::VariantPath as PvVariantPath;
-use parquet_variant_compute::{GetOptions, variant_get as pv_variant_get};
+use parquet_variant::{Variant, VariantPath as PvVariantPath};
+use parquet_variant_compute::{GetOptions, VariantArray, variant_get as pv_variant_get};
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ExecuteArrowExt;
 use vortex::dtype::{DType, Nullability};
@@ -450,7 +450,10 @@ pub async fn scan_to_promql(
             }
             (out, chunks, samples)
         }
-        (Layout::Chunk120Hybrid, WrittenLayout::Single { bytes, schema }) => {
+        (
+            Layout::Chunk120Hybrid | Layout::Chunk2hHybrid,
+            WrittenLayout::Single { bytes, schema },
+        ) => {
             let file = open_buffer(session, bytes.clone());
             let proj = [
                 "__name__",
@@ -664,6 +667,198 @@ pub async fn scan_to_promql(
             }
             (out, chunks, samples)
         }
+        (Layout::Chunk2hHotVariant, WrittenLayout::Single { bytes, schema }) => {
+            let file = open_buffer(session, bytes.clone());
+            let proj = ["__name__", "series_id", "labels", "samples"];
+            let sub = projected_subschema(schema, &proj);
+            // Push down `__name__` plus shredded `namespace` for SelectiveHot; evaluate rare
+            // `handler == "promql"` during the single-pass residual Variant blob decode below so
+            // each row's residual blob is parsed at most once.
+            let filter = match query {
+                QueryKind::SelectiveHot => variant_pushdown_filter(QueryKind::SelectiveHot),
+                QueryKind::Broad | QueryKind::SelectiveRare => {
+                    eq(get_item("__name__", root()), lit("http_requests_total"))
+                }
+            };
+            let raw = scan_vortex_to_batches(session, &file, &proj, Some(filter), &sub).await;
+            let require_handler = query == QueryKind::SelectiveRare;
+            let mut out = Vec::with_capacity(raw.len());
+            let mut chunks = 0usize;
+            let mut samples = 0usize;
+
+            for b in raw {
+                let rows = b.num_rows();
+                let va = VariantArray::try_new(b.column(2).as_ref()).expect("variant");
+                let metadata = va.metadata_column().as_binary_view();
+                let residual_val = va.value_column().as_binary_view();
+                let typed = va
+                    .typed_value_column()
+                    .expect("shredded typed_value")
+                    .as_struct();
+
+                // Read shredded hot label columns directly with zero `variant_get` overhead.
+                let shredded_sv = |name: &str| -> &StringViewArray {
+                    typed
+                        .column_by_name(name)
+                        .expect("hot shredded field")
+                        .as_struct()
+                        .column_by_name("typed_value")
+                        .expect("typed_value leaf")
+                        .as_string_view()
+                };
+                let sh_cluster = shredded_sv("cluster");
+                let sh_instance = shredded_sv("instance");
+                let sh_job = shredded_sv("job");
+                let sh_namespace = shredded_sv("namespace");
+                let sh_pod = shredded_sv("pod");
+
+                // Single-pass decode of each row's residual binary Variant object for non-hot labels.
+                let mut keep_rows: Vec<usize> = Vec::with_capacity(rows);
+                let mut client_b = StringViewBuilder::with_capacity(rows);
+                let mut code_b = StringViewBuilder::with_capacity(rows);
+                let mut handler_b = StringViewBuilder::with_capacity(rows);
+                let mut method_b = StringViewBuilder::with_capacity(rows);
+                let mut route_b = StringViewBuilder::with_capacity(rows);
+                let (mut cl, mut co, mut ha, mut me, mut ro) = (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                );
+                for r in 0..rows {
+                    cl.clear();
+                    co.clear();
+                    ha.clear();
+                    me.clear();
+                    ro.clear();
+                    if !residual_val.is_null(r)
+                        && let Ok(v) = Variant::try_new(metadata.value(r), residual_val.value(r))
+                        && let Some(obj) = v.as_object()
+                    {
+                        for (k, val) in obj.iter() {
+                            if let Some(s) = val.as_string() {
+                                match k {
+                                    "client" => cl.push_str(s),
+                                    "code" => co.push_str(s),
+                                    "handler" => ha.push_str(s),
+                                    "method" => me.push_str(s),
+                                    "route" => ro.push_str(s),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if !require_handler || ha == "promql" {
+                        keep_rows.push(r);
+                        client_b.append_value(&cl);
+                        code_b.append_value(&co);
+                        handler_b.append_value(&ha);
+                        method_b.append_value(&me);
+                        route_b.append_value(&ro);
+                    }
+                }
+                if keep_rows.is_empty() {
+                    continue;
+                }
+
+                let kept = keep_rows.len();
+                chunks += kept;
+                let list_arr = b.column(3).as_list::<i32>();
+                let samples_col = if kept == rows {
+                    samples += list_arr.value_offsets()[rows] as usize
+                        - list_arr.value_offsets()[0] as usize;
+                    b.column(3).clone()
+                } else {
+                    let inner = list_arr.values().as_struct();
+                    let src_ts = inner.column(0).as_primitive::<TimestampMillisecondType>();
+                    let src_val = inner.column(1).as_primitive::<Float64Type>();
+                    let src_off = list_arr.value_offsets();
+                    let mut new_off = Vec::with_capacity(kept + 1);
+                    new_off.push(0i32);
+                    let mut flat_ts = Vec::new();
+                    let mut flat_val = Vec::new();
+                    for &r in &keep_rows {
+                        let s = src_off[r] as usize;
+                        let e = src_off[r + 1] as usize;
+                        flat_ts.extend_from_slice(&src_ts.values()[s..e]);
+                        flat_val.extend_from_slice(&src_val.values()[s..e]);
+                        new_off.push(flat_ts.len() as i32);
+                    }
+                    samples += flat_ts.len();
+                    let st = StructArray::try_new(
+                        sample_struct_fields(),
+                        vec![
+                            Arc::new(TimestampMillisecondArray::from(flat_ts)) as ArrayRef,
+                            Arc::new(Float64Array::from(flat_val)) as ArrayRef,
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                    Arc::new(
+                        ListArray::try_new(
+                            Arc::new(Field::new(
+                                "item",
+                                DataType::Struct(sample_struct_fields()),
+                                false,
+                            )),
+                            OffsetBuffer::new(ScalarBuffer::from(new_off)),
+                            Arc::new(st),
+                            None,
+                        )
+                        .unwrap(),
+                    ) as ArrayRef
+                };
+
+                let pick_sv = |src: &StringViewArray| -> ArrayRef {
+                    if kept == rows {
+                        coalesce_non_null_utf8view(src)
+                    } else {
+                        let mut sb = StringViewBuilder::with_capacity(kept);
+                        for &r in &keep_rows {
+                            sb.append_value(if src.is_null(r) { "" } else { src.value(r) });
+                        }
+                        Arc::new(sb.finish())
+                    }
+                };
+                let sid_col: ArrayRef = if kept == rows {
+                    b.column(1).clone()
+                } else {
+                    let src = b.column(1).as_primitive::<UInt64Type>();
+                    let mut sb = UInt64Builder::with_capacity(kept);
+                    for &r in &keep_rows {
+                        sb.append_value(src.value(r));
+                    }
+                    Arc::new(sb.finish())
+                };
+
+                let lcols: Vec<ArrayRef> = vec![
+                    pick_sv(b.column(0).as_string_view()),
+                    Arc::new(client_b.finish()),
+                    pick_sv(sh_cluster),
+                    Arc::new(code_b.finish()),
+                    Arc::new(handler_b.finish()),
+                    pick_sv(sh_instance),
+                    pick_sv(sh_job),
+                    Arc::new(method_b.finish()),
+                    pick_sv(sh_namespace),
+                    pick_sv(sh_pod),
+                    Arc::new(route_b.finish()),
+                ];
+                let labels_struct =
+                    Arc::new(StructArray::try_new(label_fields.clone(), lcols, None).unwrap())
+                        as ArrayRef;
+                let (bs, be) = build_block_cols(kept, block_start, block_end);
+                out.push(
+                    RecordBatch::try_new(
+                        Arc::clone(&out_schema),
+                        vec![labels_struct, samples_col, bs, be, sid_col],
+                    )
+                    .unwrap(),
+                );
+            }
+            (out, chunks, samples)
+        }
         (
             Layout::TwoTable,
             WrittenLayout::TwoTable {
@@ -763,6 +958,154 @@ pub async fn scan_to_promql(
                     flat_ts.push(tss.value(r));
                     flat_val.push(vals.value(r));
                     cur_count += 1;
+                }
+            }
+            if cur_ord.is_some() {
+                offsets.push(flat_ts.len() as i32);
+            }
+            finish_regrouped(
+                out_schema,
+                label_fields,
+                out_sids,
+                out_lbuilders,
+                offsets,
+                flat_ts,
+                flat_val,
+                block_start,
+                block_end,
+            )
+        }
+        (
+            Layout::TwoTableHybrid,
+            WrittenLayout::TwoTable {
+                series_bytes,
+                series_schema,
+                samples_bytes,
+                samples_schema,
+            },
+        ) => {
+            let s_file = open_buffer(session, series_bytes.clone());
+            let s_proj = [
+                "__name__",
+                "series_id",
+                "series_ordinal",
+                "lbl_cluster",
+                "lbl_namespace",
+                "lbl_job",
+                "lbl_instance",
+                "lbl_pod",
+                "lbl__extra",
+            ];
+            let s_sub = projected_subschema(series_schema, &s_proj);
+            let s_batches = scan_vortex_to_batches(
+                session,
+                &s_file,
+                &s_proj,
+                Some(hybrid_pushdown_filter(query)),
+                &s_sub,
+            )
+            .await;
+
+            let require_handler = query == QueryKind::SelectiveRare;
+            let mut matched: HashMap<u32, (u64, [String; 11])> = HashMap::new();
+            let mut min_ord = u32::MAX;
+            let mut max_ord = 0u32;
+            fn sv_str(a: &StringViewArray, r: usize) -> &str {
+                if a.is_null(r) { "" } else { a.value(r) }
+            }
+            for b in &s_batches {
+                let name = b.column(0).as_string_view();
+                let sids = b.column(1).as_primitive::<UInt64Type>();
+                let ords = b.column(2).as_primitive::<UInt32Type>();
+                let cluster = b.column(3).as_string_view();
+                let namespace = b.column(4).as_string_view();
+                let job = b.column(5).as_string_view();
+                let instance = b.column(6).as_string_view();
+                let pod = b.column(7).as_string_view();
+                let map_arr = b.column(8).as_map();
+                let keys = map_arr.keys().as_string::<i32>();
+                let mvals = map_arr.values().as_string::<i32>();
+                let moff = map_arr.value_offsets();
+                for r in 0..b.num_rows() {
+                    let (mut cl, mut co, mut ha, mut me, mut ro) = ("", "", "", "", "");
+                    if !map_arr.is_null(r) {
+                        for k in (moff[r] as usize)..(moff[r + 1] as usize) {
+                            let v = if mvals.is_null(k) { "" } else { mvals.value(k) };
+                            match keys.value(k) {
+                                "client" => cl = v,
+                                "code" => co = v,
+                                "handler" => ha = v,
+                                "method" => me = v,
+                                "route" => ro = v,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if require_handler && ha != "promql" {
+                        continue;
+                    }
+                    let ord = ords.value(r);
+                    min_ord = min_ord.min(ord);
+                    max_ord = max_ord.max(ord);
+                    let vals = [
+                        name.value(r).to_string(),
+                        cl.to_string(),
+                        sv_str(cluster, r).to_string(),
+                        co.to_string(),
+                        ha.to_string(),
+                        sv_str(instance, r).to_string(),
+                        sv_str(job, r).to_string(),
+                        me.to_string(),
+                        sv_str(namespace, r).to_string(),
+                        sv_str(pod, r).to_string(),
+                        ro.to_string(),
+                    ];
+                    matched.insert(ord, (sids.value(r), vals));
+                }
+            }
+            if matched.is_empty() {
+                return (Vec::new(), 0, 0);
+            }
+
+            let p_file = open_buffer(session, samples_bytes.clone());
+            let p_proj = ["series_ordinal", "timestamp_ms", "value"];
+            let p_sub = projected_subschema(samples_schema, &p_proj);
+            let p_filter = and(
+                gt_eq(get_item("series_ordinal", root()), lit(min_ord)),
+                lt_eq(get_item("series_ordinal", root()), lit(max_ord)),
+            );
+            let p_batches =
+                scan_vortex_to_batches(session, &p_file, &p_proj, Some(p_filter), &p_sub).await;
+
+            let mut out_sids = UInt64Builder::new();
+            let mut out_lbuilders: Vec<StringViewBuilder> =
+                (0..11).map(|_| StringViewBuilder::new()).collect();
+            let mut offsets: Vec<i32> = vec![0];
+            let mut flat_ts: Vec<i64> = Vec::new();
+            let mut flat_val: Vec<f64> = Vec::new();
+            let mut cur_ord: Option<u32> = None;
+
+            for b in &p_batches {
+                let ords = b.column(0).as_primitive::<UInt32Type>();
+                let tss = b.column(1).as_primitive::<TimestampMillisecondType>();
+                let vals = b.column(2).as_primitive::<Float64Type>();
+                for r in 0..b.num_rows() {
+                    let ord = ords.value(r);
+                    let Some((sid, lvals)) = matched.get(&ord) else {
+                        continue;
+                    };
+                    if cur_ord != Some(ord) {
+                        if cur_ord.is_some() {
+                            offsets.push(flat_ts.len() as i32);
+                        }
+                        out_sids.append_value(*sid);
+                        for (i, v) in lvals.iter().enumerate() {
+                            out_lbuilders[i].append_value(v);
+                        }
+                        cur_ord = Some(ord);
+                    }
+                    flat_ts.push(tss.value(r));
+                    flat_val.push(vals.value(r));
                 }
             }
             if cur_ord.is_some() {

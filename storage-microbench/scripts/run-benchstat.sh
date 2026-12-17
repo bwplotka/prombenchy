@@ -9,7 +9,7 @@ results_dir="${RESULTS_DIR:-results}"
 bench_count="${BENCH_COUNT:-6}"
 bench_time="${BENCH_TIME:-200ms}"
 bench_filter="${BENCH_FILTER:-.}"
-layouts_csv="${LAYOUTS:-sample_wide,sample_hybrid,sample_shredded_variant,chunk120_wide,chunk120_split_wide,chunk120_hybrid,chunk2h_wide,chunk2h_shredded_variant,two_table,otap}"
+layouts_csv="${LAYOUTS:-sample_wide,sample_hybrid,sample_shredded_variant,chunk120_wide,chunk120_split_wide,chunk120_hybrid,chunk2h_wide,chunk2h_hybrid,chunk2h_shredded_variant,chunk2h_hot_variant,two_table,two_table_hybrid,otap}"
 
 mkdir -p "${results_dir}"
 
