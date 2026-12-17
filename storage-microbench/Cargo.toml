@@ -1,0 +1,27 @@
+[package]
+name = "prombenchy-storage-microbench"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Microbenchmark suite comparing columnar Vortex schemas and layouts for Prometheus.rs"
+
+[dependencies]
+arrow-array = "60.1.0"
+arrow-buffer = "60.1.0"
+arrow-schema = "60.1.0"
+arrow-select = "60.1.0"
+benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", branch = "main" }
+futures = "0.3"
+parquet-variant = "60.1.0"
+parquet-variant-compute = "60.1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+vortex = { version = "0.97.0", default-features = false, features = ["files", "parquet-variant", "tokio", "zstd"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[[bench]]
+name = "layouts"
+harness = false
+
+[profile.bench]
+debug = "line-tables-only"
