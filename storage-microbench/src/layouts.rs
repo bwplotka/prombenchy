@@ -11,8 +11,19 @@ use arrow_array::{
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
-use parquet_variant::VariantBuilderExt;
+use parquet_variant::{VariantBuilder, VariantBuilderExt};
 use parquet_variant_compute::{VariantArray, VariantArrayBuilder, shred_variant};
+use vortex::VortexSessionDefault;
+use vortex::array::arrays::{
+    ListArray as VxListArray, PrimitiveArray as VxPrimitiveArray, StructArray as VxStructArray,
+};
+use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder as VxVarBinViewBuilder};
+use vortex::array::validity::Validity as VxValidity;
+use vortex::array::{ArrayRef as VxArrayRef, IntoArray, VortexSessionExecute};
+use vortex::buffer::{Buffer as VxBuffer, BufferAllocatorRef};
+use vortex::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+use vortex::encodings::parquet_variant::ParquetVariant;
+use vortex::session::VortexSession;
 
 use crate::dataset::{Dataset, HOT_LABELS, STALE_NAN_BITS};
 
@@ -86,6 +97,13 @@ pub enum Layout {
     /// 1 row = 1 full-partition series chunk; `labels: ParquetVariant` shredded on configured fixed hot labels only,
     /// with all other labels in the unshredded binary Variant `value` blob.
     Chunk2hHotVariant,
+    /// 1 row = 1 full-partition series chunk; 4-column unshredded Variant schema (`__name__`, `series_id`,
+    /// unshredded `labels: ParquetVariant`, `samples: List<Struct<timestamp, value>>`, no `min_ts`/`max_ts`)
+    /// built via Arrow `RecordBatch`.
+    Chunk2hUnshreddedVariant,
+    /// Identical 4-column unshredded Variant schema (`__name__: Utf8`, `series_id: U64`, `labels: Variant`,
+    /// `samples: List<Struct<timestamp: I64, value: F64>>`) built directly as native Vortex arrays without Arrow.
+    Chunk2hUnshreddedVariantNative,
     /// Two files: `series` (1 row/series, wide labels) + `samples` (fixed 4-col sample table).
     TwoTable,
     /// Two files: `series` (1 row/series, 5 hot `lbl_<k>` + `lbl__extra: Map<Utf8, Utf8>`) + `samples` (fixed 4-col).
@@ -96,7 +114,7 @@ pub enum Layout {
 }
 
 impl Layout {
-    pub const ALL: [Layout; 13] = [
+    pub const ALL: [Layout; 15] = [
         Layout::SampleWide,
         Layout::SampleHybrid,
         Layout::SampleShreddedVariant,
@@ -107,6 +125,8 @@ impl Layout {
         Layout::Chunk2hHybrid,
         Layout::Chunk2hShreddedVariant,
         Layout::Chunk2hHotVariant,
+        Layout::Chunk2hUnshreddedVariant,
+        Layout::Chunk2hUnshreddedVariantNative,
         Layout::TwoTable,
         Layout::TwoTableHybrid,
         Layout::Otap,
@@ -124,6 +144,8 @@ impl Layout {
             Layout::Chunk2hHybrid => "chunk2h_hybrid",
             Layout::Chunk2hShreddedVariant => "chunk2h_shredded_variant",
             Layout::Chunk2hHotVariant => "chunk2h_hot_variant",
+            Layout::Chunk2hUnshreddedVariant => "chunk2h_unshredded_variant",
+            Layout::Chunk2hUnshreddedVariantNative => "chunk2h_unshredded_variant_native",
             Layout::TwoTable => "two_table",
             Layout::TwoTableHybrid => "two_table_hybrid",
             Layout::Otap => "otap",
@@ -135,10 +157,11 @@ impl Layout {
     }
 }
 
-/// Built Arrow input batches for a given layout.
+/// Built input arrays for a given layout (Arrow `RecordBatch`es or a native Vortex array).
 #[derive(Clone)]
 pub enum LayoutInput {
     Single(RecordBatch),
+    VortexNative(VxArrayRef),
     TwoTable {
         series: RecordBatch,
         samples: RecordBatch,
@@ -173,6 +196,10 @@ pub fn build_layout_input(ds: &Dataset, layout: Layout) -> LayoutInput {
             let mut promoted: Vec<String> = HOT_LABELS.iter().map(|s| (*s).to_string()).collect();
             promoted.sort();
             LayoutInput::Single(build_chunk_shredded_variant(ds, None, &promoted))
+        }
+        Layout::Chunk2hUnshreddedVariant => LayoutInput::Single(build_chunk_unshredded_variant(ds)),
+        Layout::Chunk2hUnshreddedVariantNative => {
+            LayoutInput::VortexNative(build_chunk_unshredded_variant_native(ds))
         }
         Layout::TwoTable => {
             let (series, samples) = build_two_table(ds);
@@ -820,6 +847,225 @@ fn build_chunk_shredded_variant(
         ],
     )
     .unwrap()
+}
+
+/// Canonical 4-column Vortex `DType` for unshredded Variant chunk storage without top-level
+/// `min_ts`/`max_ts` (`__name__: Utf8`, `series_id: U64`, `labels: Variant`,
+/// `samples: List<Struct<timestamp: I64, value: F64>>`).
+pub fn unshredded_vortex_dtype() -> DType {
+    DType::Struct(
+        StructFields::from_iter([
+            ("__name__", DType::Utf8(Nullability::NonNullable)),
+            (
+                "series_id",
+                DType::Primitive(PType::U64, Nullability::NonNullable),
+            ),
+            ("labels", DType::Variant(Nullability::NonNullable)),
+            (
+                "samples",
+                DType::List(
+                    Arc::new(DType::Struct(
+                        StructFields::from_iter([
+                            (
+                                "timestamp",
+                                DType::Primitive(PType::I64, Nullability::NonNullable),
+                            ),
+                            (
+                                "value",
+                                DType::Primitive(PType::F64, Nullability::NonNullable),
+                            ),
+                        ]),
+                        Nullability::NonNullable,
+                    )),
+                    Nullability::NonNullable,
+                ),
+            ),
+        ]),
+        Nullability::NonNullable,
+    )
+}
+
+/// Builds an unshredded Arrow `VariantArray` (`metadata`, `value`, no `typed_value`) tagged with
+/// `ARROW:extension:name = "arrow.parquet.variant"`.
+fn build_unshredded_labels_variant(ds: &Dataset) -> (Field, ArrayRef) {
+    let mut vb = VariantArrayBuilder::new(ds.series.len());
+    for s in &ds.series {
+        let mut obj = vb.new_object();
+        for (k, v) in HOT_LABELS.iter().zip(s.hot.iter()) {
+            obj.insert(k, v.as_str());
+        }
+        for (kidx, v) in &s.extra {
+            obj.insert(ds.extra_label_names[*kidx].as_str(), v.as_str());
+        }
+        obj.finish();
+    }
+    let unshredded: VariantArray = vb.build();
+
+    let mut field = unshredded.field("labels");
+    let mut meta: HashMap<String, String> = field.metadata().clone().into();
+    meta.insert(
+        "ARROW:extension:name".to_string(),
+        "arrow.parquet.variant".to_string(),
+    );
+    meta.entry("ARROW:extension:metadata".to_string())
+        .or_default();
+    field = field.with_metadata(meta);
+
+    (field, Arc::new(unshredded.into_inner()))
+}
+
+fn build_chunk_unshredded_variant(ds: &Dataset) -> RecordBatch {
+    let ns = ds.series.len();
+    let (labels_field, labels_arr) = build_unshredded_labels_variant(ds);
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("__name__", DataType::Utf8View, false),
+        Field::new("series_id", DataType::UInt64, false),
+        labels_field,
+        samples_list_field(),
+    ]));
+
+    let mut name_b = StringViewBuilder::with_capacity(ns);
+    let mut sid_b = UInt64Builder::with_capacity(ns);
+    let mut offsets: Vec<i32> = Vec::with_capacity(ns + 1);
+    offsets.push(0);
+    let mut flat_ts: Vec<i64> = Vec::with_capacity(ds.total_samples);
+    let mut flat_val: Vec<f64> = Vec::with_capacity(ds.total_samples);
+
+    for s in &ds.series {
+        name_b.append_value(&s.name);
+        sid_b.append_value(s.series_id);
+        flat_ts.extend_from_slice(&s.timestamps);
+        flat_val.extend_from_slice(&s.values);
+        offsets.push(flat_ts.len() as i32);
+    }
+
+    let sample_struct = StructArray::try_new(
+        sample_struct_fields(),
+        vec![
+            Arc::new(TimestampMillisecondArray::from(flat_ts)) as ArrayRef,
+            Arc::new(Float64Array::from(flat_val)) as ArrayRef,
+        ],
+        None,
+    )
+    .unwrap();
+    let samples_list = ListArray::try_new(
+        Arc::new(Field::new(
+            "item",
+            DataType::Struct(sample_struct_fields()),
+            false,
+        )),
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Arc::new(sample_struct),
+        None,
+    )
+    .unwrap();
+
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(name_b.finish()),
+            Arc::new(sid_b.finish()),
+            labels_arr,
+            Arc::new(samples_list),
+        ],
+    )
+    .unwrap()
+}
+
+/// Builds the 4-column unshredded Variant chunk directly as native Vortex arrays matching
+/// [`unshredded_vortex_dtype`] without constructing any Arrow `RecordBatch` or schema.
+fn build_chunk_unshredded_variant_native(ds: &Dataset) -> VxArrayRef {
+    let ns = ds.series.len();
+    let alloc = BufferAllocatorRef::statically_allocated();
+    let mut name_b = VxVarBinViewBuilder::with_capacity_in(
+        DType::Utf8(Nullability::NonNullable),
+        ns,
+        alloc.clone(),
+    );
+    let mut sid_vec: Vec<u64> = Vec::with_capacity(ns);
+    let mut meta_b = VxVarBinViewBuilder::with_capacity_in(
+        DType::Binary(Nullability::NonNullable),
+        ns,
+        alloc.clone(),
+    );
+    let mut val_b =
+        VxVarBinViewBuilder::with_capacity_in(DType::Binary(Nullability::NonNullable), ns, alloc);
+    let mut offsets: Vec<u32> = Vec::with_capacity(ns + 1);
+    offsets.push(0);
+    let mut flat_ts: Vec<i64> = Vec::with_capacity(ds.total_samples);
+    let mut flat_val: Vec<f64> = Vec::with_capacity(ds.total_samples);
+
+    for s in &ds.series {
+        name_b.append_value(s.name.as_bytes());
+        sid_vec.push(s.series_id);
+
+        let mut vb = VariantBuilder::new();
+        {
+            let mut obj = vb.new_object();
+            for (k, v) in HOT_LABELS.iter().zip(s.hot.iter()) {
+                obj.insert(k, v.as_str());
+            }
+            for (kidx, v) in &s.extra {
+                obj.insert(ds.extra_label_names[*kidx].as_str(), v.as_str());
+            }
+            obj.finish();
+        }
+        let (meta_bytes, val_bytes) = vb.finish();
+        meta_b.append_value(&meta_bytes);
+        val_b.append_value(&val_bytes);
+
+        flat_ts.extend_from_slice(&s.timestamps);
+        flat_val.extend_from_slice(&s.values);
+        offsets.push(flat_ts.len() as u32);
+    }
+
+    let names_arr = name_b.finish();
+    let sid_arr =
+        VxPrimitiveArray::new(VxBuffer::from(sid_vec), VxValidity::NonNullable).into_array();
+    let labels_arr = ParquetVariant::try_new(
+        VxValidity::NonNullable,
+        meta_b.finish(),
+        Some(val_b.finish()),
+        None,
+    )
+    .expect("native parquet variant")
+    .into_array();
+
+    let total_samples = flat_ts.len();
+    let ts_arr =
+        VxPrimitiveArray::new(VxBuffer::from(flat_ts), VxValidity::NonNullable).into_array();
+    let val_arr =
+        VxPrimitiveArray::new(VxBuffer::from(flat_val), VxValidity::NonNullable).into_array();
+    let sample_struct = VxStructArray::try_new(
+        FieldNames::from(["timestamp", "value"]),
+        vec![ts_arr, val_arr],
+        total_samples,
+        VxValidity::NonNullable,
+    )
+    .expect("native sample struct")
+    .into_array();
+
+    let offsets_arr =
+        VxPrimitiveArray::new(VxBuffer::from(offsets), VxValidity::NonNullable).into_array();
+    let mut ctx = VortexSession::default().create_execution_ctx();
+    let samples_list = VxListArray::try_new(
+        sample_struct,
+        offsets_arr,
+        VxValidity::NonNullable,
+        &mut ctx,
+    )
+    .expect("native samples list")
+    .into_array();
+
+    VxStructArray::try_new(
+        FieldNames::from(["__name__", "series_id", "labels", "samples"]),
+        vec![names_arr, sid_arr, labels_arr, samples_list],
+        ns,
+        VxValidity::NonNullable,
+    )
+    .expect("native root struct")
+    .into_array()
 }
 
 fn build_two_table(ds: &Dataset) -> (RecordBatch, RecordBatch) {

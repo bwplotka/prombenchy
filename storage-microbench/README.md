@@ -6,7 +6,7 @@ Unlike the GKE agent scenarios in the root directory and `logging/`, this scenar
 
 ## Dimensions tested
 
-- **13 layouts** (covering sample-per-row vs typed chunk-per-row vs two-table vs normalized OTAP, and wide vs hybrid Map vs dynamic/hot-only shredded Parquet Variant labels):
+- **15 layouts** (covering sample-per-row vs typed chunk-per-row vs two-table vs normalized OTAP, wide vs hybrid Map vs dynamic/hot-only/unshredded Parquet Variant labels, and Arrow-backed vs Vortex-native construction):
   - `sample_wide`: 1 row per sample; `__name__`, `series_id`, `timestamp_ms`, `value`, nullable `histogram`, and nullable `lbl_<k>` for every label.
   - `sample_hybrid`: 1 row per sample; 5 promoted hot `lbl_<k>` columns + `lbl__extra: Map<Utf8, Utf8>`.
   - `sample_shredded_variant`: 1 row per sample; `labels: ParquetVariant` shredded dynamically at >=5% row frequency.
@@ -17,6 +17,8 @@ Unlike the GKE agent scenarios in the root directory and `logging/`, this scenar
   - `chunk2h_hybrid`: 1 row per full-partition series chunk; `samples: List<Struct<timestamp, value>>`, 5 hot `lbl_<k>` + `lbl__extra: Map<Utf8, Utf8>`.
   - `chunk2h_shredded_variant`: 1 row per full-partition series chunk; `__name__`, `series_id`, `min_ts`, `max_ts`, `labels: ParquetVariant` shredded dynamically at >=5% row frequency, `samples: List<Struct<timestamp, value>>`.
   - `chunk2h_hot_variant`: 1 row per full-partition series chunk; `labels: ParquetVariant` shredded on configured fixed hot labels only (`cluster`, `namespace`, `job`, `instance`, `pod`) with all other labels in the unshredded binary Variant `value` blob, single-pass residual decode, and zero-reshred L0 concat.
+  - `chunk2h_unshredded_variant`: 1 row per full-partition series chunk; 4-column unshredded Variant schema (`__name__`, `series_id`, unshredded `labels: ParquetVariant`, `samples: List<Struct<timestamp, value>>`, no top-level `min_ts`/`max_ts`) built via Arrow `RecordBatch`.
+  - `chunk2h_unshredded_variant_native`: identical 4-column unshredded Variant schema (`__name__: Utf8`, `series_id: U64`, `labels: Variant`, `samples: List<Struct<timestamp: I64, value: F64>>`) built directly as native Vortex arrays without Arrow on write or L0 merge.
   - `two_table`: `series.vortex` (1 row per series, wide labels) + `samples.vortex` (fixed 4-column `series_ordinal, timestamp_ms, value, histogram`).
   - `two_table_hybrid`: `series.vortex` (1 row per series, 5 hot `lbl_<k>` + `lbl__extra: Map<Utf8, Utf8>`) + `samples.vortex` (fixed 4-column).
   - `otap`: 4-table normalized OpenTelemetry Arrow Protocol metrics schema (`univariate_metrics`, `resource_attrs`, `number_data_points`, `number_dp_attrs`), matching `open-telemetry/otel-arrow` and `prometheus/scrape.rs`.
@@ -35,8 +37,10 @@ Unlike the GKE agent scenarios in the root directory and `logging/`, this scenar
   - `default`: BtrBlocks adaptive compressor (ALP, FastLanes, RunEnd, Dict, FSST).
   - `compact`: Pco for numerics + Zstd for strings and binary.
 - **Operations benchmarked**:
-  - `Write`: write latency (`sec/op`), heap allocations (`B/op`, `allocs/op`), `bytes/sample`, and `file-bytes/op`.
+  - `Write`: write latency (`sec/op`), heap allocations (`B/op`, `allocs/op`), `bytes/sample`, and `file-bytes/op` (isolates `Arrow -> Vortex` conversion + compression vs direct Vortex-native write).
+  - `EncodeWrite`: end-to-end encode + write latency and allocations from raw Rust series structs to Vortex bytes.
   - `ScanToPromql`: Vortex scan with predicate/projection pushdown converting to canonical 5-column `promql-rs` `RecordBatch`es across `selective_hot` (`namespace="ns-0"`), `selective_rare` (`handler="promql"`), and `broad` (`__name__="http_requests_total"`).
+  - `TimeRangePrune`: 15-minute time-range query (12.5% selectivity) over a 2h partition with ephemeral series churn (8 x 15m slots), comparing top-level `min_ts`/`max_ts` zone-map pruning against schemas that must decode `samples` to filter timestamps.
   - `UnifyMergeL0`: reading 4 disjoint-label L0 shards, unifying their schemas (or re-shredding variants), and writing one combined L1 file.
 
 ## Prerequisites

@@ -18,7 +18,8 @@ use prombenchy_storage_microbench::layouts::{
     Layout, SHRED_PROMOTION_THRESHOLD, build_layout_input,
 };
 use prombenchy_storage_microbench::promql_scan::{
-    QueryKind, expected_query_counts, scan_to_promql,
+    QueryKind, expected_query_counts, expected_time_range_counts, scan_time_range_to_promql,
+    scan_to_promql,
 };
 use prombenchy_storage_microbench::unify::unify_merge_l0_shards;
 use prombenchy_storage_microbench::vortex_io::{Preset, write_layout};
@@ -113,6 +114,40 @@ fn main() {
                                 "bytes/sample",
                             );
                             b.report_metric(last_bytes as f64, "file-bytes/op");
+                        });
+                    }
+
+                    // 1b. End-to-end encode + write latency & allocations from raw Rust series data
+                    // (isolates Arrow RecordBatch + Variant shredding vs direct Vortex-native build).
+                    for &preset in &presets {
+                        if preset != Preset::Default {
+                            continue;
+                        }
+                        let bench_name = format!(
+                            "EncodeWrite/profile={}/values={}/window={}/preset={}{suffix}",
+                            profile.name(),
+                            val_profile.name(),
+                            window.name(),
+                            preset.name()
+                        );
+                        let rt_ref = &rt;
+                        let sess_ref = &session;
+                        let ds_clone = ds.clone();
+                        suite = suite.bench(bench_name, move |b| {
+                            b.report_allocs();
+                            let mut last_bytes = 0usize;
+                            b.reset_timer();
+                            while b.keep_running() {
+                                let built = build_layout_input(&ds_clone, layout);
+                                let (written, _) =
+                                    rt_ref.block_on(write_layout(sess_ref, &built, preset));
+                                last_bytes = written.total_bytes();
+                                black_box(written);
+                            }
+                            b.report_metric(
+                                last_bytes as f64 / total_samples as f64,
+                                "bytes/sample",
+                            );
                         });
                     }
 
@@ -213,6 +248,54 @@ fn main() {
                         }
                         b.report_metric(last_bytes as f64 / total_samples as f64, "bytes/sample");
                     });
+                }
+            }
+            // 4. Time-range pruning on a 2h partition with ephemeral series churn (8 x 15m slots,
+            // querying the middle 15m slice = 12.5% selectivity). Measures top-level `min_ts`/`max_ts`
+            // zone-map pruning vs decoding `samples` to filter timestamps.
+            if windows.contains(&Window::L1_2h) {
+                let base_2h = Dataset::generate(num_series, Window::L1_2h, profile, val_profile);
+                let (churn_ds, q_start, q_end) = base_2h.with_ephemeral_churn(8);
+                let (_exp_s, exp_p) = expected_time_range_counts(&churn_ds, q_start, q_end);
+                for &layout in &layouts {
+                    let suffix = if single_layout.is_some() {
+                        String::new()
+                    } else {
+                        format!("/layout={}", layout.name())
+                    };
+                    let input = build_layout_input(&churn_ds, layout);
+                    for &preset in &presets {
+                        let (written, _) = rt.block_on(write_layout(&session, &input, preset));
+                        let bench_name = format!(
+                            "TimeRangePrune/profile={}/values={}/preset={}{suffix}",
+                            profile.name(),
+                            val_profile.name(),
+                            preset.name()
+                        );
+                        let rt_ref = &rt;
+                        let sess_ref = &session;
+                        let written_clone = written.clone();
+                        let start_ms = churn_ds.start_ms;
+                        let end_ms = churn_ds.end_ms + 1;
+                        suite = suite.bench(bench_name, move |b| {
+                            b.report_allocs();
+                            b.reset_timer();
+                            while b.keep_running() {
+                                let (batches, chunks, samples) =
+                                    rt_ref.block_on(scan_time_range_to_promql(
+                                        sess_ref,
+                                        &written_clone,
+                                        layout,
+                                        q_start,
+                                        q_end,
+                                        start_ms,
+                                        end_ms,
+                                    ));
+                                debug_assert_eq!(samples, exp_p);
+                                black_box((batches, chunks, samples));
+                            }
+                        });
+                    }
                 }
             }
         }

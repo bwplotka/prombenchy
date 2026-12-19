@@ -510,4 +510,73 @@ impl Dataset {
             })
             .collect()
     }
+
+    /// Simulates ephemeral Kubernetes pod/series churn within a multi-hour partition by assigning
+    /// each series to one of `num_slots` disjoint time slices (e.g. 8 x 15m slices inside a 2h
+    /// partition). Returns the churned dataset plus the exact `[q_start, q_end]` bounds of the
+    /// middle slice so every layout returns identical `(series, samples)` counts for time-range
+    /// pruning benchmarks.
+    pub fn with_ephemeral_churn(&self, num_slots: usize) -> (Dataset, i64, i64) {
+        let slots = num_slots.max(1);
+        let target_slot = slots / 2;
+        let mut q_start = i64::MAX;
+        let mut q_end = i64::MIN;
+
+        let series: Vec<SeriesData> = self
+            .series
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let n = s.timestamps.len();
+                if n < slots {
+                    return s.clone();
+                }
+                let slot = idx % slots;
+                let slot_len = (n / slots).max(1);
+                let start = (slot * slot_len).min(n - 1);
+                let end = ((slot + 1) * slot_len).min(n).max(start + 1);
+                let ts = s.timestamps[start..end].to_vec();
+                if slot == target_slot {
+                    q_start = q_start.min(*ts.first().unwrap());
+                    q_end = q_end.max(*ts.last().unwrap());
+                }
+                SeriesData {
+                    name: s.name.clone(),
+                    hot: s.hot.clone(),
+                    extra: s.extra.clone(),
+                    series_id: s.series_id,
+                    timestamps: ts,
+                    values: s.values[start..end].to_vec(),
+                }
+            })
+            .collect();
+        let total_samples = series.iter().map(|s| s.timestamps.len()).sum();
+        let start_ms = series
+            .iter()
+            .filter_map(|s| s.timestamps.first().copied())
+            .min()
+            .unwrap_or(self.start_ms);
+        let end_ms = series
+            .iter()
+            .filter_map(|s| s.timestamps.last().copied())
+            .max()
+            .unwrap_or(self.end_ms);
+        if q_start == i64::MAX {
+            q_start = start_ms;
+            q_end = end_ms;
+        }
+        (
+            Dataset {
+                extra_label_names: self.extra_label_names.clone(),
+                series,
+                total_samples,
+                start_ms,
+                end_ms,
+                label_profile: self.label_profile,
+                value_profile: self.value_profile,
+            },
+            q_start,
+            q_end,
+        )
+    }
 }
