@@ -12,7 +12,7 @@
 
 use std::hint::black_box;
 
-use benchfmt::{CountingAlloc, Suite};
+use benchfmt::{ProcessAlloc, Suite};
 use prombenchy_storage_microbench::dataset::{Dataset, LabelProfile, ValueProfile, Window};
 use prombenchy_storage_microbench::layouts::{
     Layout, SHRED_PROMOTION_THRESHOLD, build_layout_input,
@@ -26,8 +26,10 @@ use prombenchy_storage_microbench::vortex_io::{Preset, write_layout};
 use vortex::VortexSessionDefault;
 use vortex::session::VortexSession;
 
+// Count allocations across all threads because Vortex runs write compression and scan tasks on
+// Tokio worker threads via `spawn_cpu`, which thread-local `CountingAlloc` misses.
 #[global_allocator]
-static ALLOC: CountingAlloc = CountingAlloc::new();
+static ALLOC: ProcessAlloc = ProcessAlloc::new();
 
 fn parse_env_list<T: Copy>(var: &str, default: &[T], parse: fn(&str) -> Option<T>) -> Vec<T> {
     match std::env::var(var) {
