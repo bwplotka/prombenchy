@@ -35,3 +35,7 @@ stop: check-deps ## Stop a logging benchmark scenario on the logging cluster.
 	@test -n "$(SCENARIO)" || (echo "SCENARIO variable is not set" ; exit 1)
 	@echo "## Stopping logging benchmark $(BENCH_NAME) with scenario $(SCENARIO)"
 	bash ./scripts/bench-stop.sh $(BENCH_NAME) $(SCENARIO) $(CLUSTER_NAME)
+
+.PHONY: verify
+verify: ## Run Cloud Logging seq accounting and parity verification (pass flags via VERIFY_ARGS or BENCH_NAME).
+	cd tools/verify && go run . $(if $(BENCH_NAME),--cluster $(CLUSTER_NAME) --namespace $(BENCH_NAME)) $(VERIFY_ARGS)
