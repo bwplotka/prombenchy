@@ -1,0 +1,51 @@
+---
+name: storage-microbench
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "storage-microbench/**"
+      - ".github/workflows/storage-microbench.yml"
+  pull_request:
+    paths:
+      - "storage-microbench/**"
+      - ".github/workflows/storage-microbench.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: storage-microbench
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        # `vortex-io` 0.97.0 pulls in `custom-labels` (`bindgen`), which requires `libclang`.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: storage-microbench -> target
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --locked --release
