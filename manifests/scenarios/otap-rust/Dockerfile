@@ -1,7 +1,8 @@
-# Build from the open-telemetry/otel-arrow repository root (branch bwplotka/otap-bench-v4):
+# Build from the open-telemetry/otel-arrow repository root
+# (open-telemetry/otel-arrow#5242 + scrape_native_histograms on branch bwplotka/otap-bench-expfmt-0.2.0-proto):
 #   docker build -f manifests/scenarios/otap-rust/Dockerfile \
-#     -t gcr.io/gpe-test-1/otap-df-engine:prometheus-receiver-gcp-auth-v0.3.0 /path/to/otel-arrow
-FROM rust:1.99-bookworm AS builder
+#     -t gcr.io/gpe-test-1/otap-df-engine:prometheus-receiver-gcp-auth-v0.5.0 /path/to/otel-arrow
+FROM rust:1.96.1-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*
 
