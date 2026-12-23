@@ -6,12 +6,15 @@ use arrow_array::{ArrayRef, RecordBatch, new_null_array};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
-use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::ChunkedArray;
+use vortex::array::{ArrayRef as VxArrayRef, IntoArray, VortexSessionExecute};
 use vortex::arrow::ExecuteArrowExt;
 use vortex::session::VortexSession;
 
 use crate::layouts::Layout;
-use crate::vortex_io::{Preset, WrittenLayout, open_buffer, write_vortex_batch};
+use crate::vortex_io::{
+    Preset, WrittenLayout, open_buffer, write_vortex_array, write_vortex_batch,
+};
 
 async fn read_full_batch(
     session: &VortexSession,
@@ -184,8 +187,9 @@ pub async fn unify_merge_l0_shards(
         Layout::SampleHybrid
         | Layout::Chunk120Hybrid
         | Layout::Chunk2hHybrid
-        | Layout::Chunk2hHotVariant => {
-            // Fixed schema across all L0 shards (including fixed hot-label Variant shredding):
+        | Layout::Chunk2hHotVariant
+        | Layout::Chunk2hUnshreddedVariant => {
+            // Fixed schema across all L0 shards (including fixed hot-label or unshredded Variant):
             // direct concat with zero column alignment and zero unshred/re-shred.
             let mut all = Vec::new();
             for s in shards {
@@ -197,6 +201,34 @@ pub async fn unify_merge_l0_shards(
             let schema = all[0].schema();
             let merged = arrow_select::concat::concat_batches(&schema, &all).expect("concat");
             let (out, _) = write_vortex_batch(session, &merged, preset).await;
+            out.len()
+        }
+        Layout::Chunk2hUnshreddedVariantNative => {
+            // Pure Vortex-native L0 merge: identical `DType` across shards, so concatenate Vortex
+            // chunks directly via `ChunkedArray` and rewrite with zero Arrow conversion.
+            let mut chunks: Vec<VxArrayRef> = Vec::new();
+            let mut dtype = None;
+            for s in shards {
+                let WrittenLayout::VortexNative { bytes } = s else {
+                    unreachable!()
+                };
+                let file = open_buffer(session, bytes.clone());
+                dtype.get_or_insert_with(|| file.dtype().clone());
+                let mut stream = file
+                    .scan()
+                    .expect("scan")
+                    .into_array_stream()
+                    .expect("stream");
+                while let Some(arr) = stream.try_next().await.expect("next") {
+                    if !arr.is_empty() {
+                        chunks.push(arr);
+                    }
+                }
+            }
+            let merged = ChunkedArray::try_new(chunks, dtype.expect("non-empty shards"))
+                .expect("vortex chunked concat")
+                .into_array();
+            let (out, _) = write_vortex_array(session, &merged, preset).await;
             out.len()
         }
         Layout::SampleShreddedVariant | Layout::Chunk2hShreddedVariant => {

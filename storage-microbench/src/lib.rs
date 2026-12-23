@@ -10,10 +10,26 @@ mod tests {
     use vortex::session::VortexSession;
 
     use crate::dataset::{Dataset, LabelProfile, ValueProfile, Window};
-    use crate::layouts::{Layout, SHRED_PROMOTION_THRESHOLD, build_layout_input};
-    use crate::promql_scan::{QueryKind, expected_query_counts, scan_to_promql};
+    use crate::layouts::{
+        Layout, LayoutInput, SHRED_PROMOTION_THRESHOLD, build_layout_input, unshredded_vortex_dtype,
+    };
+    use crate::promql_scan::{
+        QueryKind, expected_query_counts, expected_time_range_counts, scan_time_range_to_promql,
+        scan_to_promql,
+    };
     use crate::unify::unify_merge_l0_shards;
     use crate::vortex_io::{Preset, verify_stale_nan, write_layout};
+
+    #[test]
+    fn native_unshredded_variant_matches_exact_vortex_dtype() {
+        let ds = Dataset::generate(16, Window::L0_1m, LabelProfile::Normal, ValueProfile::Mixed);
+        let LayoutInput::VortexNative(arr) =
+            build_layout_input(&ds, Layout::Chunk2hUnshreddedVariantNative)
+        else {
+            panic!("expected VortexNative");
+        };
+        assert_eq!(arr.dtype(), &unshredded_vortex_dtype());
+    }
 
     #[tokio::test]
     async fn stale_nan_bit_preservation() {
@@ -90,6 +106,44 @@ mod tests {
             assert!(
                 merged_bytes > 0,
                 "empty merged output for {}",
+                layout.name()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn time_range_prune_matches_across_all_layouts() {
+        let session = VortexSession::default();
+        let base = Dataset::generate(
+            200,
+            Window::L1_2h,
+            LabelProfile::Wide200,
+            ValueProfile::Mixed,
+        );
+        let (ds, q_start, q_end) = base.with_ephemeral_churn(8);
+        let (exp_s, exp_p) = expected_time_range_counts(&ds, q_start, q_end);
+        assert!(
+            exp_s > 0 && exp_p > 0,
+            "expected non-empty time-range slice"
+        );
+
+        for layout in Layout::ALL {
+            let input = build_layout_input(&ds, layout);
+            let (written, _) = write_layout(&session, &input, Preset::Default).await;
+            let (_batches, _chunks, got_p) = scan_time_range_to_promql(
+                &session,
+                &written,
+                layout,
+                q_start,
+                q_end,
+                ds.start_ms,
+                ds.end_ms + 1,
+            )
+            .await;
+            assert_eq!(
+                got_p,
+                exp_p,
+                "time-range mismatch for layout={} (exp_series={exp_s})",
                 layout.name()
             );
         }
